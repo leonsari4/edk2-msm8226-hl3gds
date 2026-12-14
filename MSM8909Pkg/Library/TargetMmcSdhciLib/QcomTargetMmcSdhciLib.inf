@@ -20,6 +20,8 @@
   DebugLib
   GpioTlmmLib
   MicroLibC
+  Pm8x41Lib
+  TimerLib
 
 [Pcd.common]
   gQcomTokenSpaceGuid.PcdGpioTlmmBaseAddress

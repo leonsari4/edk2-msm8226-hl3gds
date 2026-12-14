@@ -16,6 +16,10 @@
   gArmTokenSpaceGuid.PcdSystemMemoryBase|0x00000000
   gArmTokenSpaceGuid.PcdSystemMemorySize|0x60000000
   
+  # USB OTG: ChipIdea controller usb@f9a55000 (EhciDxe quirks)
+  gQcomTokenSpaceGuid.PcdUsbEhciChipIdeaQuirk|TRUE
+  gQcomTokenSpaceGuid.PcdUsbEhciVendorBase|0xF9A55000
+
   # Framebuffer (720x1280)
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferWidth|720
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferHeight|1280

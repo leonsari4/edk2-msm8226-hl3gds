@@ -56,6 +56,7 @@
   MallocLib|MSM8909Pkg/Library/MallocLib/MallocLib.inf
   KeypadDeviceHelperLib|MSM8909Pkg/Library/KeypadDeviceHelperLib/KeypadDeviceHelperLib.inf
   KeypadDeviceImplLib|MSM8909Pkg/Library/KeypadDeviceImplLib/KeypadDeviceImplLib.inf
+  GpioI2cLib|MSM8909Pkg/Library/GpioI2cLib/GpioI2cLib.inf
   DloadUtilLib|MSM8909Pkg/Library/DloadUtilLib/DloadUtilLib.inf
   QcomPlatformClockInitLib|MSM8909Pkg/Library/QcomPlatformClockInitLib/QcomPlatformClockInitLib.inf
   QcomPlatformMmcLib|MSM8909Pkg/Library/PlatformMmcLib/QcomPlatformMmcLib.inf
@@ -314,6 +315,7 @@
   MSM8909Pkg/Drivers/GpioTlmmInterruptDxe/GpioTlmmInterruptDxe.inf
   MSM8909Pkg/Drivers/SpmiDxe/SpmiDxe.inf
   MSM8909Pkg/Drivers/Pm8x41Dxe/Pm8x41Dxe.inf
+  MSM8909Pkg/Drivers/FtsTouchDxe/FtsTouchDxe.inf
   MSM8909Pkg/Drivers/GenericKeypadDeviceDxe/GenericKeypadDeviceDxe.inf
   MSM8909Pkg/Drivers/KeypadDxe/KeypadDxe.inf
   MSM8909Pkg/Drivers/ClockDxe/ClockDxe.inf
@@ -331,9 +333,13 @@
   MSM8909Pkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf
   MSM8909Pkg/Drivers/LogoDxe/LogoDxe.inf
   #
-  # USB Host Support
+  # USB Host Support (OTG on the micro-USB port)
   #
+  MSM8909Pkg/Drivers/UsbOtgDxe/UsbOtgDxe.inf
+  MdeModulePkg/Bus/Pci/NonDiscoverablePciDeviceDxe/NonDiscoverablePciDeviceDxe.inf
+  MSM8909Pkg/Drivers/EhciDxe/EhciDxe.inf
   MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+  MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
 
   #
   # USB Mass Storage Support

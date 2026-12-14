@@ -1,0 +1,43 @@
+## @file
+#  USB OTG host mode for the Samsung SM-N7502 (hl3gds, MSM8226): ChipIdea
+#  controller + 28nm PHY bring-up, SMB358 OTG boost, SM5502 D+/D- routing,
+#  then hand-off to EhciDxe through NonDiscoverablePciDeviceDxe.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = UsbOtgDxe
+  FILE_GUID                      = 2B7E5C91-4D3A-4F86-9C1E-8A62F0D47B35
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = UsbOtgDxeInitialize
+
+[Sources.common]
+  UsbOtgDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  MSM8909Pkg/MSM8909Pkg.dec
+
+[LibraryClasses]
+  DebugLib
+  IoLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  GpioTlmmLib
+  GpioI2cLib
+  Pm8x41Lib
+  ClockLib
+  NonDiscoverableDeviceRegistrationLib
+
+[Protocols]
+  gEfiUsb2HcProtocolGuid            ## CONSUMES
+
+[Depex]
+  TRUE

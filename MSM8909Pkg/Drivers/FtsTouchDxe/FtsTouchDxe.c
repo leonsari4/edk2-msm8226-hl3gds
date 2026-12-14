@@ -1,0 +1,430 @@
+/** @file
+  STMicroelectronics FingerTip (FTS) touchscreen of the Samsung SM-N7502
+  (Galaxy Note 3 Neo Duos, hl3gds).
+
+  Hardware, from the stock device tree (fts_touch@49 on i2c@f9927000):
+    I2C address 0x49 on BLSP1 QUP5, SDA = GPIO 18, SCL = GPIO 19
+    (driven here as a bit-banged bus, see GpioI2cLib), interrupt = GPIO 17
+    (low while events are waiting), power = GPIO 31 (fts,vdd_en-gpio).
+  Protocol, from Samsung's driver drivers/input/touchscreen/fts_ts.c of the
+  hl3gds kernel (cat12300000/android_kernel_samsung_hl3gds):
+    chip id        write B6 00 07, read 5 bytes: [1] = 0x39, [2] = 0x80
+    system reset   write B6 00 23 01, then read 0x85 until event 0x10
+    start          0x91 sleep out, 0x93 sense on, 0xA2 calibrate,
+                   0xA1 flush, B6 00 1C 41 interrupt enable
+    events         write B6 00 45, read 2 bytes: count = value >> 10;
+                   then 0x86 reads count * 8 bytes
+    touch event    byte 0: low nibble 3 enter / 4 leave / 5 motion,
+                   high nibble finger id; x = b1 | (b2 & 0x0F) << 8,
+                   y = b2 >> 4 | b3 << 4 (0..720 x 0..1280, panel pixels)
+
+  Produces EFI_ABSOLUTE_POINTER_PROTOCOL and TOUCH_STATE_PROTOCOL (used by
+  the keypad's touch zones to drive the boot menu).
+
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include <PiDxe.h>
+#include <Library/LKEnvLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/DebugLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/TimerLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/QcomGpioTlmmLib.h>
+#include <Library/GpioI2cLib.h>
+#include <Protocol/AbsolutePointer.h>
+#include <Protocol/TouchState.h>
+
+#define FTS_I2C_ADDR          0x49
+#define FTS_GPIO_SDA          18
+#define FTS_GPIO_SCL          19
+#define FTS_GPIO_IRQ          17
+#define FTS_GPIO_VDD_EN       31
+
+#define FTS_MAX_X             720
+#define FTS_MAX_Y             1280
+
+#define FTS_ID0               0x39
+#define FTS_ID1               0x80
+
+#define FTS_EVENT_SIZE        8
+#define FTS_FIFO_MAX          32
+
+#define READ_STATUS           0x84
+#define READ_ONE_EVENT        0x85
+#define READ_ALL_EVENT        0x86
+#define SLEEPOUT              0x91
+#define SENSEON               0x93
+#define FLUSHBUFFER           0xA1
+#define FORCECALIBRATION      0xA2
+
+#define EVENTID_NO_EVENT          0x00
+#define EVENTID_ENTER_POINTER     0x03
+#define EVENTID_LEAVE_POINTER     0x04
+#define EVENTID_MOTION_POINTER    0x05
+#define EVENTID_ERROR             0x0F
+#define EVENTID_CONTROLLER_READY  0x10
+
+#define POLL_100NS            (20 * 10000)  /* 20 ms */
+#define POLL_FORCE_READ_EVERY 25            /* read the FIFO every 0.5 s even without IRQ */
+#define LOG_TOUCHES           6             /* touches printed on screen, for testing */
+
+#define NO_FINGER             0xFF
+
+STATIC GPIO_I2C_BUS  mBus = { FTS_GPIO_SDA, FTS_GPIO_SCL, 5 };
+
+STATIC EFI_EVENT     mPollEvent;
+STATIC UINTN         mPollCount;
+STATIC UINT16        mActiveMask;      /* bit n = finger id n is down */
+STATIC UINT8         mPrimary = NO_FINGER;
+STATIC UINT32        mCurX;
+STATIC UINT32        mCurY;
+STATIC BOOLEAN       mChanged;
+STATIC UINTN         mLogged;
+/* A tap shorter than one keypad poll still counts as one press */
+STATIC BOOLEAN       mPressLatch;
+STATIC UINT32        mLatchX;
+STATIC UINT32        mLatchY;
+
+STATIC EFI_ABSOLUTE_POINTER_MODE      mMode;
+STATIC EFI_ABSOLUTE_POINTER_PROTOCOL  mAbsPointer;
+STATIC TOUCH_STATE_PROTOCOL           mTouchState;
+
+STATIC EFI_STATUS
+FtsWrite (
+  IN CONST UINT8  *Buf,
+  IN UINTN        Len
+  )
+{
+  return GpioI2cTransfer (&mBus, FTS_I2C_ADDR, Buf, Len, NULL, 0);
+}
+
+STATIC EFI_STATUS
+FtsRead (
+  IN  CONST UINT8  *Reg,
+  IN  UINTN        RegLen,
+  OUT UINT8        *Buf,
+  IN  UINTN        Len
+  )
+{
+  return GpioI2cTransfer (&mBus, FTS_I2C_ADDR, Reg, RegLen, Buf, Len);
+}
+
+STATIC EFI_STATUS
+FtsCommand (
+  IN UINT8  Cmd
+  )
+{
+  return FtsWrite (&Cmd, 1);
+}
+
+/* Read single events until "controller ready" (or an error event). */
+STATIC EFI_STATUS
+FtsWaitForReady (
+  VOID
+  )
+{
+  UINT8  Reg = READ_ONE_EVENT;
+  UINT8  Ev[FTS_EVENT_SIZE];
+  UINTN  Try;
+
+  for (Try = 0; Try < 50; Try++) {
+    SetMem (Ev, sizeof (Ev), 0);
+    if (!EFI_ERROR (FtsRead (&Reg, 1, Ev, sizeof (Ev)))) {
+      if (Ev[0] == EVENTID_CONTROLLER_READY) {
+        return EFI_SUCCESS;
+      }
+      if (Ev[0] == EVENTID_ERROR) {
+        DEBUG ((EFI_D_ERROR, "FTS: error event %02x %02x %02x %02x while waiting for ready\n",
+                Ev[0], Ev[1], Ev[2], Ev[3]));
+        return EFI_DEVICE_ERROR;
+      }
+    }
+    MicroSecondDelay (10000);
+  }
+
+  return EFI_TIMEOUT;
+}
+
+STATIC VOID
+FtsHandleEvent (
+  IN CONST UINT8  *Ev
+  )
+{
+  UINT8   EventId = Ev[0] & 0x0F;
+  UINT8   Finger  = (Ev[0] >> 4) & 0x0F;
+  UINT32  X;
+  UINT32  Y;
+
+  if (EventId == EVENTID_ENTER_POINTER || EventId == EVENTID_MOTION_POINTER) {
+    X = Ev[1] | ((Ev[2] & 0x0F) << 8);
+    Y = ((Ev[2] & 0xF0) >> 4) | (Ev[3] << 4);
+    if (X >= FTS_MAX_X) {
+      X = FTS_MAX_X - 1;
+    }
+    if (Y >= FTS_MAX_Y) {
+      Y = FTS_MAX_Y - 1;
+    }
+
+    mActiveMask |= (UINT16)(1 << Finger);
+    if (mPrimary == NO_FINGER) {
+      mPrimary = Finger;
+    }
+    if (Finger == mPrimary) {
+      mCurX = X;
+      mCurY = Y;
+      mChanged = TRUE;
+      if (EventId == EVENTID_ENTER_POINTER) {
+        mPressLatch = TRUE;
+        mLatchX = X;
+        mLatchY = Y;
+      }
+    }
+
+    if (EventId == EVENTID_ENTER_POINTER && mLogged < LOG_TOUCHES) {
+      mLogged++;
+      DEBUG ((EFI_D_ERROR, "FTS: touch %u at x=%u y=%u\n", Finger, X, Y));
+    }
+  } else if (EventId == EVENTID_LEAVE_POINTER) {
+    mActiveMask &= (UINT16)~(1 << Finger);
+    if (Finger == mPrimary) {
+      mPrimary = NO_FINGER;
+    }
+    mChanged = TRUE;
+  }
+  /* Everything else (status, hover, error) is ignored. */
+}
+
+STATIC VOID
+EFIAPI
+FtsPoll (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  STATIC UINT8  Buf[FTS_EVENT_SIZE * FTS_FIFO_MAX];
+  UINT8         CountReg[3] = { 0xB6, 0x00, 0x45 };
+  UINT8         AllReg = READ_ALL_EVENT;
+  UINT8         Raw[2];
+  UINTN         Count;
+  UINTN         Index;
+
+  mPollCount++;
+
+  /* The interrupt line is low while events are waiting. */
+  if (gGpioTlmm->Get (FTS_GPIO_IRQ) != 0 && (mPollCount % POLL_FORCE_READ_EVERY) != 0) {
+    return;
+  }
+
+  if (EFI_ERROR (FtsRead (CountReg, sizeof (CountReg), Raw, sizeof (Raw)))) {
+    return;
+  }
+  Count = (UINTN)((Raw[0] | (Raw[1] << 8)) >> 10);
+  if (Count == 0) {
+    return;
+  }
+  if (Count > FTS_FIFO_MAX) {
+    Count = FTS_FIFO_MAX;
+  }
+
+  if (EFI_ERROR (FtsRead (&AllReg, 1, Buf, Count * FTS_EVENT_SIZE))) {
+    return;
+  }
+  for (Index = 0; Index < Count; Index++) {
+    FtsHandleEvent (&Buf[Index * FTS_EVENT_SIZE]);
+  }
+}
+
+STATIC BOOLEAN
+EFIAPI
+TouchStateGetCurrent (
+  IN  TOUCH_STATE_PROTOCOL  *This,
+  OUT UINT32                *X,
+  OUT UINT32                *Y
+  )
+{
+  if (mActiveMask != 0) {
+    *X = mCurX;
+    *Y = mCurY;
+    mPressLatch = FALSE;
+    return TRUE;
+  }
+  if (mPressLatch) {
+    /* finger already lifted, but this press was never seen: report it once */
+    *X = mLatchX;
+    *Y = mLatchY;
+    mPressLatch = FALSE;
+    return TRUE;
+  }
+  *X = mCurX;
+  *Y = mCurY;
+  return FALSE;
+}
+
+STATIC EFI_STATUS
+EFIAPI
+AbsPointerReset (
+  IN EFI_ABSOLUTE_POINTER_PROTOCOL  *This,
+  IN BOOLEAN                        ExtendedVerification
+  )
+{
+  mChanged = FALSE;
+  return EFI_SUCCESS;
+}
+
+STATIC EFI_STATUS
+EFIAPI
+AbsPointerGetState (
+  IN  EFI_ABSOLUTE_POINTER_PROTOCOL  *This,
+  OUT EFI_ABSOLUTE_POINTER_STATE     *State
+  )
+{
+  if (State == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+  if (!mChanged) {
+    return EFI_NOT_READY;
+  }
+  mChanged = FALSE;
+
+  State->CurrentX = mCurX;
+  State->CurrentY = mCurY;
+  State->CurrentZ = 0;
+  State->ActiveButtons = (mActiveMask != 0) ? EFI_ABSP_TouchActive : 0;
+  return EFI_SUCCESS;
+}
+
+STATIC VOID
+EFIAPI
+AbsPointerWaitForInput (
+  IN EFI_EVENT  Event,
+  IN VOID       *Context
+  )
+{
+  if (mChanged) {
+    gBS->SignalEvent (Event);
+  }
+}
+
+STATIC EFI_STATUS
+FtsInitChip (
+  VOID
+  )
+{
+  UINT8       IdReg[3]    = { 0xB6, 0x00, 0x07 };
+  UINT8       Reset[4]    = { 0xB6, 0x00, 0x23, 0x01 };
+  UINT8       IntEn[4]    = { 0xB6, 0x00, 0x1C, 0x41 };
+  UINT8       StatusReg   = READ_STATUS;
+  UINT8       Id[5];
+  UINT8       St[4];
+  UINTN       Try;
+  EFI_STATUS  Status = EFI_DEVICE_ERROR;
+
+  /* The controller needs ~200 ms after power-on before it answers (fts_init). */
+  for (Try = 0; Try < 5; Try++) {
+    SetMem (Id, sizeof (Id), 0);
+    Status = FtsRead (IdReg, sizeof (IdReg), Id, sizeof (Id));
+    if (!EFI_ERROR (Status)) {
+      break;
+    }
+    MicroSecondDelay (50000);
+  }
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "FTS: no answer at I2C 0x%02x (GPIO %u/%u): %r\n",
+            FTS_I2C_ADDR, FTS_GPIO_SDA, FTS_GPIO_SCL, Status));
+    return Status;
+  }
+  DEBUG ((EFI_D_ERROR, "FTS: chip id %02x %02x %02x %02x\n", Id[1], Id[2], Id[3], Id[4]));
+  if (Id[1] != FTS_ID0 || Id[2] != FTS_ID1) {
+    DEBUG ((EFI_D_ERROR, "FTS: unexpected chip id (want %02x %02x)\n", FTS_ID0, FTS_ID1));
+    return EFI_UNSUPPORTED;
+  }
+
+  FtsWrite (Reset, sizeof (Reset));
+  MicroSecondDelay (10000);
+  Status = FtsWaitForReady ();
+  DEBUG ((EFI_D_ERROR, "FTS: reset -> %r\n", Status));
+  /* Samsung's driver continues after an error event too; so do we. */
+
+  FtsCommand (SLEEPOUT);
+  MicroSecondDelay (10000);
+  FtsCommand (SENSEON);
+  FtsCommand (FORCECALIBRATION);
+  FtsCommand (FLUSHBUFFER);
+  FtsWrite (IntEn, sizeof (IntEn));
+
+  SetMem (St, sizeof (St), 0);
+  FtsRead (&StatusReg, 1, St, sizeof (St));
+  DEBUG ((EFI_D_ERROR, "FTS: status %02x %02x %02x %02x\n", St[0], St[1], St[2], St[3]));
+  return EFI_SUCCESS;
+}
+
+EFI_STATUS
+EFIAPI
+FtsTouchDxeInitialize (
+  IN EFI_HANDLE        ImageHandle,
+  IN EFI_SYSTEM_TABLE  *SystemTable
+  )
+{
+  EFI_STATUS  Status;
+  EFI_HANDLE  Handle = NULL;
+  BOOLEAN     WasOn;
+
+  DEBUG ((EFI_D_ERROR, "N7502 UEFI build 1: buttons, touch, SD card\n"));
+
+  /* Power: GPIO 31 enables the touch supply (fts_vdd_on). */
+  WasOn = gGpioTlmm->Get (FTS_GPIO_VDD_EN) != 0;
+  gGpioTlmm->SetFunction (FTS_GPIO_VDD_EN, 0);
+  gGpioTlmm->SetDriveStrength (FTS_GPIO_VDD_EN, 2);
+  gGpioTlmm->DirectionOutput (FTS_GPIO_VDD_EN, 1);
+
+  /* Interrupt line: input without pull (fts_init_gpio). */
+  gGpioTlmm->SetFunction (FTS_GPIO_IRQ, 0);
+  gGpioTlmm->SetPull (FTS_GPIO_IRQ, GPIO_PULL_NONE);
+  gGpioTlmm->DirectionInput (FTS_GPIO_IRQ);
+
+  GpioI2cInit (&mBus);
+
+  MicroSecondDelay (WasOn ? 20000 : 220000);
+
+  Status = FtsInitChip ();
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "FTS: touchscreen not available (%r)\n", Status));
+    return Status;
+  }
+
+  mMode.AbsoluteMinX = 0;
+  mMode.AbsoluteMinY = 0;
+  mMode.AbsoluteMinZ = 0;
+  mMode.AbsoluteMaxX = FTS_MAX_X - 1;
+  mMode.AbsoluteMaxY = FTS_MAX_Y - 1;
+  mMode.AbsoluteMaxZ = 0;
+  mMode.Attributes   = 0;
+
+  mAbsPointer.Reset    = AbsPointerReset;
+  mAbsPointer.GetState = AbsPointerGetState;
+  mAbsPointer.Mode     = &mMode;
+  mTouchState.GetCurrent = TouchStateGetCurrent;
+
+  Status = gBS->CreateEvent (EVT_NOTIFY_WAIT, TPL_NOTIFY, AbsPointerWaitForInput,
+                             NULL, &mAbsPointer.WaitForInput);
+  ASSERT_EFI_ERROR (Status);
+
+  Status = gBS->CreateEvent (EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK, FtsPoll,
+                             NULL, &mPollEvent);
+  ASSERT_EFI_ERROR (Status);
+  Status = gBS->SetTimer (mPollEvent, TimerPeriodic, POLL_100NS);
+  ASSERT_EFI_ERROR (Status);
+
+  Status = gBS->InstallMultipleProtocolInterfaces (
+                  &Handle,
+                  &gEfiAbsolutePointerProtocolGuid, &mAbsPointer,
+                  &gTouchStateProtocolGuid,         &mTouchState,
+                  NULL
+                  );
+  ASSERT_EFI_ERROR (Status);
+
+  DEBUG ((EFI_D_ERROR, "FTS: touchscreen ready (top = up, middle = enter, bottom = down)\n"));
+  return EFI_SUCCESS;
+}

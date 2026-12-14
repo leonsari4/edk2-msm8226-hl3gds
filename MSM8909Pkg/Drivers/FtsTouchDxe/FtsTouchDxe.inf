@@ -1,0 +1,40 @@
+## @file
+#  STMicro FTS touchscreen of the Samsung SM-N7502 (hl3gds), bit-banged I2C.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = FtsTouchDxe
+  FILE_GUID                      = 6D2B8E41-93C7-4F0A-B5E2-7A19C64D30F8
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = FtsTouchDxeInitialize
+
+[Sources.common]
+  FtsTouchDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  MSM8909Pkg/MSM8909Pkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  DebugLib
+  MemoryAllocationLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  GpioTlmmLib
+  GpioI2cLib
+
+[Protocols]
+  gEfiAbsolutePointerProtocolGuid   ## PRODUCES
+  gTouchStateProtocolGuid           ## PRODUCES
+
+[Depex]
+  TRUE

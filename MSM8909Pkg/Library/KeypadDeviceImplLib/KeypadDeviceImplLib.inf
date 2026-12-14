@@ -20,3 +20,7 @@
   Pm8x41Lib
   TimerLib
   GpioTlmmLib
+  UefiBootServicesTableLib
+
+[Protocols]
+  gTouchStateProtocolGuid

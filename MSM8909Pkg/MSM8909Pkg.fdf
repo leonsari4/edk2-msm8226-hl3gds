@@ -142,6 +142,7 @@ READ_LOCK_STATUS   = TRUE
   INF MSM8909Pkg/Drivers/GpioTlmmInterruptDxe/GpioTlmmInterruptDxe.inf
   INF MSM8909Pkg/Drivers/SpmiDxe/SpmiDxe.inf
   INF MSM8909Pkg/Drivers/Pm8x41Dxe/Pm8x41Dxe.inf
+  INF MSM8909Pkg/Drivers/FtsTouchDxe/FtsTouchDxe.inf
   INF MSM8909Pkg/Drivers/GenericKeypadDeviceDxe/GenericKeypadDeviceDxe.inf
   INF MSM8909Pkg/Drivers/KeypadDxe/KeypadDxe.inf
   INF MSM8909Pkg/Drivers/ClockDxe/ClockDxe.inf
@@ -149,9 +150,13 @@ READ_LOCK_STATUS   = TRUE
 
 
   #
-  # USB Host Support
+  # USB Host Support (OTG on the micro-USB port)
   #
+  INF MSM8909Pkg/Drivers/UsbOtgDxe/UsbOtgDxe.inf
+  INF MdeModulePkg/Bus/Pci/NonDiscoverablePciDeviceDxe/NonDiscoverablePciDeviceDxe.inf
+  INF MSM8909Pkg/Drivers/EhciDxe/EhciDxe.inf
   INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+  INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
 
   #
   # USB Mass Storage Support

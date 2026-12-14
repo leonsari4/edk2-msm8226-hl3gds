@@ -39,4 +39,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: boot-hl3gds
-          path: workspace/boot.img
+          path: |
+            workspace/boot.img
+            workspace/n7502-uefi-lk2nd.img
