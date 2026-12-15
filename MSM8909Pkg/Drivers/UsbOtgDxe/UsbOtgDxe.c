@@ -41,7 +41,7 @@
 #include <Library/NonDiscoverableDeviceRegistrationLib.h>
 #include <Protocol/Usb2HostController.h>
 
-#define STEP(s) DEBUG((EFI_D_ERROR, "UsbOtg: " s "\n"))
+#define STEP(s) DEBUG((EFI_D_INFO, "UsbOtg: " s "\n"))
 
 /* PM8226 LDOs of the USB PHY (SPMI SID 1, stock DT pm8226@1 regulator@4900/5300) */
 #define PM8226_L10                 0x14900 /* HSUSB_1p8 */
@@ -252,7 +252,7 @@ CheckPhySupply (
   UINT8 En   = gPm8x41->pm8x41_reg_read(Ldo + LDO_ENABLE);
   UINT8 Vset = gPm8x41->pm8x41_reg_read(Ldo + LDO_VSET);
 
-  DEBUG((EFI_D_ERROR, "UsbOtg: %a status %02x enable %02x vset %02x\n", Name, St, En, Vset));
+  DEBUG((EFI_D_INFO, "UsbOtg: %a status %02x enable %02x vset %02x\n", Name, St, En, Vset));
   if (En & LDO_ENABLE_BIT) {
     return;
   }
@@ -326,7 +326,7 @@ DumpMuic (
     }
   }
 
-  DEBUG((EFI_D_ERROR,
+  DEBUG((EFI_D_INFO,
          "UsbOtg: MUIC %a: id %02x ctrl %02x adc %02x type %02x %02x %02x sw %02x %02x vbus %02x\n",
          When, Val[0], Val[1], Val[2], Val[3], Val[4], Val[5], Val[6], Val[7], Val[8]));
 }
@@ -542,7 +542,7 @@ StartOtgPower (
   if (!EFI_ERROR(Status)) {
     Status = gBS->SetTimer(mOtgMonitorEvent, TimerPeriodic, OTG_MONITOR_100NS);
   }
-  DEBUG((EFI_D_ERROR, "UsbOtg: OTG plug monitor: %r\n", Status));
+  DEBUG((EFI_ERROR(Status) ? EFI_D_ERROR : EFI_D_INFO, "UsbOtg: OTG plug monitor: %r\n", Status));
 }
 
 STATIC VOID
@@ -598,7 +598,8 @@ PhyTuneAndPowerOnReset (
     UlpiApplyTuning();
   }
 
-  DEBUG((EFI_D_ERROR, "UsbOtg: PHY reset: ULPI %r after %u ms, vendor %02x, tuning %02x %02x %02x %02x%a\n",
+  DEBUG((EFI_ERROR(Status) ? EFI_D_ERROR : EFI_D_INFO,
+         "UsbOtg: PHY reset: ULPI %r after %u ms, vendor %02x, tuning %02x %02x %02x %02x%a\n",
          Status, (UINT32)Ms, Id, T[0], T[1], T[2], T[3], Lost ? " (rewritten)" : ""));
 }
 
@@ -765,7 +766,7 @@ UsbOtgDxeInitialize (
 
   mOp  = USB_CAP + (MmioRead32(USB_CAP) & 0xFF);
   mLpm = (MmioRead32(USB_HCCPARAMS) & HCCPARAMS_LEN) != 0;
-  DEBUG((EFI_D_ERROR, "UsbOtg: controller id %08x, caplength %02x, LPM %u\n",
+  DEBUG((EFI_D_INFO, "UsbOtg: controller id %08x, caplength %02x, LPM %u\n",
          MmioRead32(USB_ID), MmioRead32(USB_CAP) & 0xFF, mLpm));
 
   Status = ResetAndConfigure();
@@ -782,7 +783,8 @@ UsbOtgDxeInitialize (
              (UINTN)USB_EHCI_BASE,
              (UINTN)USB_EHCI_SIZE
              );
-  DEBUG((EFI_D_ERROR, "UsbOtg: EHCI registered at 0x%08x: %r\n", (UINT32)USB_EHCI_BASE, Status));
+  DEBUG((EFI_ERROR(Status) ? EFI_D_ERROR : EFI_D_INFO,
+         "UsbOtg: EHCI registered at 0x%08x: %r\n", (UINT32)USB_EHCI_BASE, Status));
 
   if (!EFI_ERROR(Status)) {
     if (!EFI_ERROR(gBS->CreateEvent(EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK,

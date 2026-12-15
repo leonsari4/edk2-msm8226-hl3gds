@@ -116,7 +116,7 @@ EhcChipIdeaLogPort (
   mPortLogs++;
   Op = (UINTN)FixedPcdGet32 (PcdUsbEhciVendorBase) + 0x100 + Ehc->CapLen;
   DEBUG ((
-    DEBUG_ERROR,
+    DEBUG_INFO,
     "EhcPort %a: portsc %08x sts %08x | ulpi func %02x ifc %02x otg %02x intsts %02x line %02x miscA %02x\n",
     Tag,
     MmioRead32 (Op + 0x44),
@@ -229,7 +229,7 @@ EhcChipIdeaPostReset (
   }
 
   DEBUG ((
-    DEBUG_ERROR,
+    DEBUG_INFO,
     "EhcChipIdea: PHY POR, ULPI back after %d ms, tuning after POR %02x %02x %02x %02x%a\n",
     PorMs,
     (UINT32)Tuning[0] & 0xFF,
@@ -295,7 +295,7 @@ EhcChipIdeaPostReset (
   Ehc->CiBootConnectPorts = (UINT32)((1U << (Ehc->HcStructParams & HCSP_NPORTS)) - 1);
 
   DEBUG ((
-    DEBUG_ERROR,
+    DEBUG_INFO,
     "EhcChipIdea: mode=%08x cmd=%08x portsc=%08x sts=%08x ttctrl=%08x gencfg2=%08x miscA=%02x\n",
     MmioRead32 (Op + ModeOffset),
     MmioRead32 (Op),

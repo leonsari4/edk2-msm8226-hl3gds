@@ -525,17 +525,10 @@ PlatformBootManagerBeforeConsole (
   PlatformRegisterSetupKey();
 
   //
-  // Add the hardcoded serial console device path to ConIn, ConOut, ErrOut.
+  // No serial console: the "serial port" of this platform is the log window
+  // on the panel (FrameBufferSerialPortLib).  A terminal on it drew every
+  // console line a second time, with raw ANSI escape codes, over the log.
   //
-  ASSERT (FixedPcdGet8 (PcdDefaultTerminalType) == 4);
-  CopyGuid (&mSerialConsole.TermType.Guid, &gEfiTtyTermGuid);
-
-  EfiBootManagerUpdateConsoleVariable (ConIn,
-    (EFI_DEVICE_PATH_PROTOCOL *)&mSerialConsole, NULL);
-  EfiBootManagerUpdateConsoleVariable (ConOut,
-    (EFI_DEVICE_PATH_PROTOCOL *)&mSerialConsole, NULL);
-  EfiBootManagerUpdateConsoleVariable (ErrOut,
-    (EFI_DEVICE_PATH_PROTOCOL *)&mSerialConsole, NULL);
 
   //
   // Signal EndOfDxe PI Event

@@ -25,3 +25,7 @@
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferHeight|1280
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleWidth|720
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleHeight|1280
+
+  # Log window at the bottom: 2 px separator + 2 px gap + 24 rows of 24 px.
+  # The GOP screen (boot menu, UEFI Shell) is the 720 x 700 part above it.
+  gMSM8909PkgTokenSpaceGuid.PcdFrameBufferLogHeight|580

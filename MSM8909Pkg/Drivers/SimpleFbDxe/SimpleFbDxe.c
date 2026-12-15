@@ -220,10 +220,20 @@ SimpleFbDxeInitialize
     EFI_HANDLE          hUEFIDisplayHandle      = NULL;
 
     /* Retrieve simple frame buffer from pre-SEC bootloader */
-    DEBUG((EFI_D_ERROR, "SimpleFbDxe: Retrieve MIPI FrameBuffer parameters from PCD\n"));
+    DEBUG((EFI_D_INFO, "SimpleFbDxe: Retrieve MIPI FrameBuffer parameters from PCD\n"));
     UINT32              MipiFrameBufferAddr     = FixedPcdGet32(PcdMipiFrameBufferAddress);
     UINT32              MipiFrameBufferWidth    = FixedPcdGet32(PcdMipiFrameBufferWidth);
     UINT32              MipiFrameBufferHeight   = FixedPcdGet32(PcdMipiFrameBufferHeight);
+
+    /*
+     * The bottom PcdFrameBufferLogHeight lines are the log window of
+     * FrameBufferSerialPortLib: the GOP screen ends above it, so the
+     * console never draws over the log (and the log never over the console).
+     */
+    if (FixedPcdGet32(PcdFrameBufferLogHeight) < MipiFrameBufferHeight)
+    {
+        MipiFrameBufferHeight -= FixedPcdGet32(PcdFrameBufferLogHeight);
+    }
 
     /* Sanity check */
     if (MipiFrameBufferAddr == 0 || MipiFrameBufferWidth == 0 || MipiFrameBufferHeight == 0)

@@ -39,16 +39,23 @@ STATIC VOID UartInit(VOID)
   MmioWrite32(0xFD901E00 + 0x30, 0x000236FF);
   MmioWrite32(0xFD901E00 + 0x34, 0x03020001);
   MmioWrite32(0xFD901E00 + 0x24, 720*4);
-  MmioWrite32(0xFD900600 + 0x18, (1 << (3)));
-  
+
 /* Move from old FB to the Windows Mobile platform one, so it fits with the UEFIplat */
   MmioWrite32(0xFD901E14,0x00400000);
+
+  /*
+   * Flush the RGB0 pipe (CTL0 flush bit 3, the pipe lk2nd scans out with)
+   * after all of its registers are written, so that format, stride and the
+   * new address are taken over together at the next frame.
+   */
+  MmioWrite32(0xFD900600 + 0x18, (1 << (3)));
   MmioWrite32(0xfd900618,0x00000001);
-  MmioWrite32(0xfd900718,0x00000001); 
+  MmioWrite32(0xfd900718,0x00000001);
 
 
   SerialPortInitialize();
 
+  DEBUG((EFI_D_ERROR, "SM-N7502 UEFI build 2 (" __DATE__ " " __TIME__ ")\n"));
   DEBUG((EFI_D_INFO, "\nTianoCore on MSM8226 (ARM)\n"));
   DEBUG(
       (EFI_D_INFO, "Firmware version %s built %a %a\n\n",

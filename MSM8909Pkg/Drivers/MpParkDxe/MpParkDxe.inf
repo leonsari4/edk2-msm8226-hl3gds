@@ -1,0 +1,44 @@
+## @file
+#  Start CPU1-3 of the Samsung SM-N7502 (MSM8228) and park them in the
+#  reserved "MPPark Code" region, as Samsung's hl3gds kernel starts them.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = MpParkDxe
+  FILE_GUID                      = 439EF24E-24BD-4005-A743-4C00FACE821A
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = MpParkDxeInitialize
+
+[Sources.common]
+  MpParkDxe.c
+
+[Sources.ARM]
+  Arm/MpParkSpin.S
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  MSM8909Pkg/MSM8909Pkg.dec
+
+[LibraryClasses]
+  ArmLib
+  ArmSmcLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  GpioTlmmLib
+  IoLib
+  PrintLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Depex]
+  TRUE

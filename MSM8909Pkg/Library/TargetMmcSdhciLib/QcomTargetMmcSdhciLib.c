@@ -61,7 +61,7 @@ STATIC VOID SdLdoOn(CONST CHAR8 *Name, UINT32 Base)
   UINT8 Mode = gPm8x41->pm8x41_reg_read(Base + LDO_REG_MODE);
   UINT8 En   = gPm8x41->pm8x41_reg_read(Base + LDO_REG_ENABLE);
 
-  DEBUG((EFI_D_ERROR, "SD: %a type %02x/%02x range %u vset %u mode %02x enable %02x\n",
+  DEBUG((EFI_D_INFO, "SD: %a type %02x/%02x range %u vset %u mode %02x enable %02x\n",
          Name, Type, Sub, Rng, Set, Mode, En));
 
   if (Type != QPNP_TYPE_LDO || Sub < QPNP_SUBTYPE_P50 || Sub > QPNP_SUBTYPE_P1200) {

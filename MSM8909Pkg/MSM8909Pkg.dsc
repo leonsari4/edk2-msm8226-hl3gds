@@ -293,8 +293,6 @@
   MdeModulePkg/Universal/Console/ConPlatformDxe/ConPlatformDxe.inf
   MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf
   MdeModulePkg/Universal/Console/GraphicsConsoleDxe/GraphicsConsoleDxe.inf
-  MdeModulePkg/Universal/Console/TerminalDxe/TerminalDxe.inf
-  MdeModulePkg/Universal/SerialDxe/SerialDxe.inf
 
   MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf
 
@@ -316,6 +314,8 @@
   MSM8909Pkg/Drivers/SpmiDxe/SpmiDxe.inf
   MSM8909Pkg/Drivers/Pm8x41Dxe/Pm8x41Dxe.inf
   MSM8909Pkg/Drivers/FtsTouchDxe/FtsTouchDxe.inf
+  MSM8909Pkg/Drivers/CypressTouchkeyDxe/CypressTouchkeyDxe.inf
+  MSM8909Pkg/Drivers/MpParkDxe/MpParkDxe.inf
   MSM8909Pkg/Drivers/GenericKeypadDeviceDxe/GenericKeypadDeviceDxe.inf
   MSM8909Pkg/Drivers/KeypadDxe/KeypadDxe.inf
   MSM8909Pkg/Drivers/ClockDxe/ClockDxe.inf

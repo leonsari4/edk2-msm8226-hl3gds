@@ -40,6 +40,7 @@
   gQcomPm8x41ProtocolGuid = { 0xb6e811d5, 0x1dce, 0x4ccb, { 0xaf, 0x21, 0xe9, 0xf7, 0xef, 0x68, 0x60, 0x7b } }
   gEFIDroidKeypadDeviceProtocolGuid = { 0xb27625b5, 0x0b6c, 0x4614, { 0xaa, 0x3c, 0x33, 0x13, 0xb5, 0x1d, 0x36, 0x46 } }
   gTouchStateProtocolGuid = { 0x3f9c6d2e, 0x8b41, 0x4a57, { 0x9e, 0x0d, 0x6c, 0x21, 0xb5, 0x73, 0xa8, 0x14 } }
+  gTouchKeyStateProtocolGuid = { 0x508f08af, 0x0a79, 0x4652, { 0xa6, 0xc8, 0x57, 0xcd, 0xf9, 0xb6, 0xdc, 0xff } }
 
 [PcdsFixedAtBuild.common]
   # Simple FrameBuffer
@@ -50,6 +51,8 @@
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferPixelBpp|32|UINT32|0x0000a403
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleWidth|720|UINT32|0x0000a404
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleHeight|1280|UINT32|0x0000a405 
+  # Height of the log window at the bottom of the panel (0 = no log, full-screen GOP)
+  gMSM8909PkgTokenSpaceGuid.PcdFrameBufferLogHeight|0|UINT32|0x0000a406
   gArmPlatformTokenSpaceGuid.PcdSystemMemoryUefiRegionSize|0x00D00000|UINT32|0x00000036 #0x00800000
   gArmPlatformTokenSpaceGuid.PcdCPUCorePrimaryStackSize|0x10000|UINT32|0x00000038
   gArmPlatformTokenSpaceGuid.PcdCPUCoreSecondaryStackSize|0x10000|UINT32|0x00000039

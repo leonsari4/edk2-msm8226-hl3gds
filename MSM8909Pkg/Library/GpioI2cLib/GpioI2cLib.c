@@ -23,6 +23,14 @@
 #define I2C_STRETCH_TIMEOUT_US 5000
 #define I2C_RISE_TIMEOUT_US    1000
 
+/* Bus errors are logged unless the caller asked for a quiet bus. */
+#define I2C_LOG(Bus, Expression)  \
+  do {                            \
+    if (!(Bus)->Quiet) {          \
+      DEBUG (Expression);         \
+    }                             \
+  } while (FALSE)
+
 STATIC VOID
 LineLow (
   IN UINT32  Gpio
@@ -89,7 +97,7 @@ SclHigh (
   LineRelease(Bus->SclGpio);
   Status = LineWaitHigh(Bus->SclGpio, I2C_STRETCH_TIMEOUT_US);
   if (EFI_ERROR(Status)) {
-    DEBUG((EFI_D_ERROR, "i2c: SCL gpio %u stuck low\n", Bus->SclGpio));
+    I2C_LOG(Bus, (EFI_D_ERROR, "i2c: SCL gpio %u stuck low\n", Bus->SclGpio));
   }
   return Status;
 }
@@ -113,7 +121,7 @@ I2cStart (
   LineRelease(Bus->SdaGpio);
   Status = LineWaitHigh(Bus->SdaGpio, I2C_RISE_TIMEOUT_US);
   if (EFI_ERROR(Status)) {
-    DEBUG((EFI_D_ERROR, "i2c: SDA gpio %u stuck low before START\n", Bus->SdaGpio));
+    I2C_LOG(Bus, (EFI_D_ERROR, "i2c: SDA gpio %u stuck low before START\n", Bus->SdaGpio));
     return Status;
   }
 
@@ -168,8 +176,8 @@ I2cWriteByte (
 
     Status = SclHigh(Bus);
     if (EFI_ERROR(Status)) {
-      DEBUG((EFI_D_ERROR, "i2c: write byte %u bit %d: SCL stuck\n",
-             (UINT32)Index, Bit));
+      I2C_LOG(Bus, (EFI_D_ERROR, "i2c: write byte %u bit %d: SCL stuck\n",
+                    (UINT32)Index, Bit));
       return Status;
     }
     Delay(Bus);
@@ -184,7 +192,7 @@ I2cWriteByte (
 
   Status = SclHigh(Bus);
   if (EFI_ERROR(Status)) {
-    DEBUG((EFI_D_ERROR, "i2c: write byte %u ACK: SCL stuck\n", (UINT32)Index));
+    I2C_LOG(Bus, (EFI_D_ERROR, "i2c: write byte %u ACK: SCL stuck\n", (UINT32)Index));
     return Status;
   }
   Delay(Bus);
@@ -195,8 +203,8 @@ I2cWriteByte (
   LineRelease(Bus->SdaGpio);
 
   if (Nack) {
-    DEBUG((EFI_D_ERROR, "i2c: NACK after write byte %u (0x%02x)\n",
-           (UINT32)Index, Byte));
+    I2C_LOG(Bus, (EFI_D_ERROR, "i2c: NACK after write byte %u (0x%02x)\n",
+                  (UINT32)Index, Byte));
     return EFI_DEVICE_ERROR;
   }
 
@@ -223,8 +231,8 @@ I2cReadByte (
 
     Status = SclHigh(Bus);
     if (EFI_ERROR(Status)) {
-      DEBUG((EFI_D_ERROR, "i2c: read byte %u bit %u: SCL stuck\n",
-             (UINT32)Index, (UINT32)Bit));
+      I2C_LOG(Bus, (EFI_D_ERROR, "i2c: read byte %u bit %u: SCL stuck\n",
+                    (UINT32)Index, (UINT32)Bit));
       return Status;
     }
     Delay(Bus);
@@ -244,7 +252,7 @@ I2cReadByte (
 
   Status = SclHigh(Bus);
   if (EFI_ERROR(Status)) {
-    DEBUG((EFI_D_ERROR, "i2c: read byte %u ACK: SCL stuck\n", (UINT32)Index));
+    I2C_LOG(Bus, (EFI_D_ERROR, "i2c: read byte %u ACK: SCL stuck\n", (UINT32)Index));
     return Status;
   }
   Delay(Bus);
@@ -370,13 +378,33 @@ GpioI2cTransfer (
    * those transfers as two independent bus cycles before giving up.
    */
   if (EFI_ERROR(Status) && WriteLen != 0 && ReadLen != 0) {
-    DEBUG((EFI_D_ERROR, "i2c: combined write/read failed, retrying with STOP\n"));
+    I2C_LOG(Bus, (EFI_D_ERROR, "i2c: combined write/read failed, retrying with STOP\n"));
     Status = GpioI2cTransferOnce(Bus, Address, WriteBuf, WriteLen, NULL, 0);
     if (!EFI_ERROR(Status)) {
       MicroSecondDelay(100);
       Status = GpioI2cTransferOnce(Bus, Address, NULL, 0, ReadBuf, ReadLen);
     }
   }
+
+  return Status;
+}
+
+EFI_STATUS
+GpioI2cProbe (
+  IN GPIO_I2C_BUS  *Bus,
+  IN UINT8         Address
+  )
+{
+  GPIO_I2C_BUS  QuietBus = *Bus;
+  EFI_STATUS    Status;
+
+  QuietBus.Quiet = TRUE;
+
+  Status = I2cStart(&QuietBus);
+  if (!EFI_ERROR(Status)) {
+    Status = I2cWriteByte(&QuietBus, (UINT8)(Address << 1), 0);
+  }
+  I2cStop(&QuietBus);
 
   return Status;
 }

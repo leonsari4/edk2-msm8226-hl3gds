@@ -16,6 +16,7 @@
   MSM8909Pkg/MSM8909Pkg.dec
 
 [LibraryClasses]
+  DebugLib
   KeypadDeviceHelperLib
   Pm8x41Lib
   TimerLib
@@ -24,3 +25,4 @@
 
 [Protocols]
   gTouchStateProtocolGuid
+  gTouchKeyStateProtocolGuid

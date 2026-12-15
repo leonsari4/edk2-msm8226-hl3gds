@@ -16,11 +16,8 @@
 [LibraryClasses]
   ArmLib
   PcdLib
-  IoLib
-  HobLib
   CompilerIntrinsicsLib
   CacheMaintenanceLib
-  TimerLib
 
 [Pcd]
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferAddress
@@ -29,3 +26,4 @@
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferPixelBpp
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleWidth
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleHeight
+  gMSM8909PkgTokenSpaceGuid.PcdFrameBufferLogHeight

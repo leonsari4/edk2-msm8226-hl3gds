@@ -6,8 +6,10 @@
 #include <Library/KeypadDeviceImplLib.h>
 #include <Library/KeypadDeviceHelperLib.h>
 #include <Library/UefiBootServicesTableLib.h>
+#include <Library/DebugLib.h>
 #include <Protocol/KeypadDevice.h>
 #include <Protocol/TouchState.h>
+#include <Protocol/TouchKeyState.h>
 
 //
 // SM-N7502 (hl3gds) keys, from the stock device tree:
@@ -15,6 +17,8 @@
 //   Home         TLMM GPIO 108, active low (gpio_keys/home_key)   -> Escape
 //   Volume up    TLMM GPIO 106, active low (gpio_keys/vol_up)     -> Up
 //   Volume down  TLMM GPIO 107, active low (gpio_keys/vol_down)   -> Down
+//   Menu, Back   capacitive keys (CypressTouchkeyDxe)            -> Tab, Escape
+// Every press of these keys is printed in the log window ("Key: ...").
 // Touchscreen zones (FtsTouchDxe, 720 x 1280 panel pixels):
 //   top 40 %  -> Up,  middle 20 % -> Enter,  bottom 40 % -> Down
 //
@@ -30,6 +34,7 @@ typedef enum {
   KEY_DEVICE_TYPE_PM8X41,
   KEY_DEVICE_TYPE_PM8X41_PON,
   KEY_DEVICE_TYPE_TOUCH_ZONE,
+  KEY_DEVICE_TYPE_TOUCHKEY,
 } KEY_DEVICE_TYPE;
 
 typedef struct {
@@ -47,6 +52,13 @@ typedef struct {
   // touch zone: rows [ZoneTop, ZoneBottom) of the panel
   UINT32           ZoneTop;
   UINT32           ZoneBottom;
+
+  // capacitive key: TOUCHKEY_MENU or TOUCHKEY_BACK
+  UINT32           TouchKeyMask;
+
+  // shown in the log window on every press (NULL: not logged)
+  CONST CHAR8      *Name;
+  BOOLEAN          WasPressed;
 } KEY_CONTEXT_PRIVATE;
 
 STATIC KEY_CONTEXT_PRIVATE KeyContextPower;
@@ -56,13 +68,17 @@ STATIC KEY_CONTEXT_PRIVATE KeyContextVolumeDown;
 STATIC KEY_CONTEXT_PRIVATE KeyContextTouchUp;
 STATIC KEY_CONTEXT_PRIVATE KeyContextTouchEnter;
 STATIC KEY_CONTEXT_PRIVATE KeyContextTouchDown;
+STATIC KEY_CONTEXT_PRIVATE KeyContextMenu;
+STATIC KEY_CONTEXT_PRIVATE KeyContextBack;
 
 //
-// Touch zones first: the helper keeps one pressed-bit per key code, and the
-// physical keys (processed last) must win, so that the Power+Volume combos
-// still work.
+// Capacitive keys and touch zones first: the helper keeps one pressed-bit
+// per key code (all characters share one), and the physical keys (processed
+// last) must win, so that the Power+Volume combos still work.
 //
 STATIC KEY_CONTEXT_PRIVATE* KeyList[] = {
+  &KeyContextMenu,
+  &KeyContextBack,
   &KeyContextTouchUp,
   &KeyContextTouchEnter,
   &KeyContextTouchDown,
@@ -72,8 +88,10 @@ STATIC KEY_CONTEXT_PRIVATE* KeyList[] = {
   &KeyContextVolumeDown
 };
 
-STATIC TOUCH_STATE_PROTOCOL  *mTouchState = NULL;
-STATIC UINTN                 mTouchLookups = 0;
+STATIC TOUCH_STATE_PROTOCOL     *mTouchState = NULL;
+STATIC UINTN                    mTouchLookups = 0;
+STATIC TOUCHKEY_STATE_PROTOCOL  *mTouchKeyState = NULL;
+STATIC UINTN                    mTouchKeyLookups = 0;
 
 STATIC
 VOID
@@ -88,6 +106,9 @@ KeypadInitializeKeyContextPrivate (
   Context->PonType = 0;
   Context->ZoneTop = 0;
   Context->ZoneBottom = 0;
+  Context->TouchKeyMask = 0;
+  Context->Name = NULL;
+  Context->WasPressed = FALSE;
 }
 
 STATIC
@@ -112,8 +133,9 @@ KeypadKeyCodeToKeyContext (
 STATIC
 VOID
 KeypadSetupGpioKey (
-  UINT32  KeyCode,
-  UINT8   Gpio
+  UINT32       KeyCode,
+  UINT8        Gpio,
+  CONST CHAR8  *Name
   )
 {
   KEY_CONTEXT_PRIVATE  *Context = KeypadKeyCodeToKeyContext (KeyCode);
@@ -121,6 +143,21 @@ KeypadSetupGpioKey (
   Context->DeviceType = KEY_DEVICE_TYPE_TLMM;
   Context->Gpio = Gpio;
   Context->ActiveLow = TRUE;
+  Context->Name = Name;
+  Context->IsValid = TRUE;
+}
+
+STATIC
+VOID
+KeypadSetupTouchKey (
+  KEY_CONTEXT_PRIVATE  *Context,
+  UINT32               Mask,
+  CONST CHAR8          *Name
+  )
+{
+  Context->DeviceType = KEY_DEVICE_TYPE_TOUCHKEY;
+  Context->TouchKeyMask = Mask;
+  Context->Name = Name;
   Context->IsValid = TRUE;
 }
 
@@ -152,15 +189,19 @@ KeypadDeviceImplConstructor (
     KeypadInitializeKeyContextPrivate (KeyList[Index]);
   }
 
-  KeypadSetupGpioKey (115, 106);   // Volume up
-  KeypadSetupGpioKey (114, 107);   // Volume down
-  KeypadSetupGpioKey (102, 108);   // Home
+  KeypadSetupGpioKey (115, 106, "Volume Up");
+  KeypadSetupGpioKey (114, 107, "Volume Down");
+  KeypadSetupGpioKey (102, 108, "Home");
 
   // Power: PM8226 PON, KPDPWR_N real-time status (PonType 0)
   Context = KeypadKeyCodeToKeyContext (116);
   Context->DeviceType = KEY_DEVICE_TYPE_PM8X41_PON;
   Context->PonType = 0x0;
+  Context->Name = "Power";
   Context->IsValid = TRUE;
+
+  KeypadSetupTouchKey (&KeyContextMenu, TOUCHKEY_MENU, "Menu (touch key)");
+  KeypadSetupTouchKey (&KeyContextBack, TOUCHKEY_BACK, "Back (touch key)");
 
   KeypadSetupTouchZone (&KeyContextTouchUp,    0,             ZONE_UP_END);
   KeypadSetupTouchZone (&KeyContextTouchEnter, ZONE_UP_END,   ZONE_DOWN_TOP);
@@ -205,6 +246,12 @@ EFI_STATUS EFIAPI KeypadDeviceImplReset (KEYPAD_DEVICE_PROTOCOL *This)
   LibKeyInitializeKeyContext (&KeyContextTouchDown.EfiKeyContext);
   KeyContextTouchDown.EfiKeyContext.KeyData.Key.ScanCode = SCAN_DOWN;
 
+  LibKeyInitializeKeyContext (&KeyContextMenu.EfiKeyContext);
+  KeyContextMenu.EfiKeyContext.KeyData.Key.UnicodeChar = CHAR_TAB;
+
+  LibKeyInitializeKeyContext (&KeyContextBack.EfiKeyContext);
+  KeyContextBack.EfiKeyContext.KeyData.Key.ScanCode = SCAN_ESC;
+
   return EFI_SUCCESS;
 }
 
@@ -217,6 +264,7 @@ EFI_STATUS KeypadDeviceImplGetKeys (KEYPAD_DEVICE_PROTOCOL *This, KEYPAD_RETURN_
   BOOLEAN  Touched = FALSE;
   UINT32   TouchX = 0;
   UINT32   TouchY = 0;
+  UINT32   TouchKeys = 0;
 
   // The touch driver may load after the keypad; look for it a while.
   if (mTouchState == NULL && mTouchLookups < 2000) {
@@ -227,6 +275,17 @@ EFI_STATUS KeypadDeviceImplGetKeys (KEYPAD_DEVICE_PROTOCOL *This, KEYPAD_RETURN_
   }
   if (mTouchState != NULL) {
     Touched = mTouchState->GetCurrent (mTouchState, &TouchX, &TouchY);
+  }
+
+  // Same for the capacitive keys.
+  if (mTouchKeyState == NULL && mTouchKeyLookups < 2000) {
+    mTouchKeyLookups++;
+    if (EFI_ERROR (gBS->LocateProtocol (&gTouchKeyStateProtocolGuid, NULL, (VOID **)&mTouchKeyState))) {
+      mTouchKeyState = NULL;
+    }
+  }
+  if (mTouchKeyState != NULL) {
+    TouchKeys = mTouchKeyState->GetKeys (mTouchKeyState);
   }
 
   for (Index = 0; Index < ARRAY_SIZE (KeyList); Index++) {
@@ -260,6 +319,12 @@ EFI_STATUS KeypadDeviceImplGetKeys (KEYPAD_DEVICE_PROTOCOL *This, KEYPAD_RETURN_
       GpioStatus = (Touched && TouchY >= Context->ZoneTop && TouchY < Context->ZoneBottom) ? 1 : 0;
       RC = 0;
     }
+    else if (Context->DeviceType == KEY_DEVICE_TYPE_TOUCHKEY) {
+      if (mTouchKeyState == NULL)
+        continue;
+      GpioStatus = ((TouchKeys & Context->TouchKeyMask) != 0) ? 1 : 0;
+      RC = 0;
+    }
     else {
       continue;
     }
@@ -267,6 +332,10 @@ EFI_STATUS KeypadDeviceImplGetKeys (KEYPAD_DEVICE_PROTOCOL *This, KEYPAD_RETURN_
       continue;
     // update key status
     IsPressed = (GpioStatus ? 1 : 0) ^ Context->ActiveLow;
+    if (IsPressed && !Context->WasPressed && Context->Name != NULL) {
+      DEBUG ((EFI_D_ERROR, "Key: %a\n", Context->Name));
+    }
+    Context->WasPressed = IsPressed;
     LibKeyUpdateKeyStatus (&Context->EfiKeyContext, KeypadReturnApi, IsPressed, Delta);
   }
 

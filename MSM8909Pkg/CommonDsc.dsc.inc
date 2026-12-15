@@ -303,7 +303,10 @@
   gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000000
 !else
   gEfiMdePkgTokenSpaceGuid.PcdDebugPropertyMask|0x0f
-  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x800B05C7
+  # Errors only: the screen log window shows DEBUG_ERROR lines (the drivers
+  # of this port print their status at that level); the INFO flood of the
+  # DXE core and the bus drivers pushed everything useful off the screen.
+  gEfiMdePkgTokenSpaceGuid.PcdDebugPrintErrorLevel|0x80000000
 !endif
   #
   # Optional feature to help prevent EFI memory map fragments

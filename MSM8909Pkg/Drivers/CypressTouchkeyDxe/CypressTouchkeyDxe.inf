@@ -1,0 +1,40 @@
+## @file
+#  Cypress capacitive Menu / Back keys of the Samsung SM-N7502 (hl3gds),
+#  bit-banged I2C, PM8226 GPIO 2 supply and MPP 6 key lights.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = CypressTouchkeyDxe
+  FILE_GUID                      = 65908B03-05BD-4E67-B4EA-A32C3AAE0AFE
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = CypressTouchkeyDxeInitialize
+
+[Sources.common]
+  CypressTouchkeyDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  MSM8909Pkg/MSM8909Pkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  DebugLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  GpioTlmmLib
+  Pm8x41Lib
+  GpioI2cLib
+
+[Protocols]
+  gTouchKeyStateProtocolGuid        ## PRODUCES
+
+[Depex]
+  TRUE

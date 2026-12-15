@@ -69,10 +69,13 @@
 #define POLL_100NS            (20 * 10000)  /* 20 ms */
 #define POLL_FORCE_READ_EVERY 25            /* read the FIFO every 0.5 s even without IRQ */
 #define LOG_TOUCHES           6             /* touches printed on screen, for testing */
+#define LOG_OTHER_EVENTS      3             /* non-touch events printed on screen */
+#define POWER_CYCLES          3             /* power-on attempts before giving up */
 
 #define NO_FINGER             0xFF
 
-STATIC GPIO_I2C_BUS  mBus = { FTS_GPIO_SDA, FTS_GPIO_SCL, 5 };
+/* Quiet: a missing chip would otherwise print every NACK of every retry. */
+STATIC GPIO_I2C_BUS  mBus = { FTS_GPIO_SDA, FTS_GPIO_SCL, 5, TRUE };
 
 STATIC EFI_EVENT     mPollEvent;
 STATIC UINTN         mPollCount;
@@ -82,6 +85,7 @@ STATIC UINT32        mCurX;
 STATIC UINT32        mCurY;
 STATIC BOOLEAN       mChanged;
 STATIC UINTN         mLogged;
+STATIC UINTN         mOtherLogged;
 /* A tap shorter than one keypad poll still counts as one press */
 STATIC BOOLEAN       mPressLatch;
 STATIC UINT32        mLatchX;
@@ -192,8 +196,12 @@ FtsHandleEvent (
       mPrimary = NO_FINGER;
     }
     mChanged = TRUE;
+  } else if (Ev[0] != EVENTID_NO_EVENT && mOtherLogged < LOG_OTHER_EVENTS) {
+    /* Everything else (status, hover, error) is ignored; show the first few. */
+    mOtherLogged++;
+    DEBUG ((EFI_D_ERROR, "FTS: event %02x %02x %02x %02x %02x %02x %02x %02x\n",
+            Ev[0], Ev[1], Ev[2], Ev[3], Ev[4], Ev[5], Ev[6], Ev[7]));
   }
-  /* Everything else (status, hover, error) is ignored. */
 }
 
 STATIC VOID
@@ -331,20 +339,19 @@ FtsInitChip (
     MicroSecondDelay (50000);
   }
   if (EFI_ERROR (Status)) {
-    DEBUG ((EFI_D_ERROR, "FTS: no answer at I2C 0x%02x (GPIO %u/%u): %r\n",
-            FTS_I2C_ADDR, FTS_GPIO_SDA, FTS_GPIO_SCL, Status));
     return Status;
   }
-  DEBUG ((EFI_D_ERROR, "FTS: chip id %02x %02x %02x %02x\n", Id[1], Id[2], Id[3], Id[4]));
   if (Id[1] != FTS_ID0 || Id[2] != FTS_ID1) {
-    DEBUG ((EFI_D_ERROR, "FTS: unexpected chip id (want %02x %02x)\n", FTS_ID0, FTS_ID1));
+    DEBUG ((EFI_D_ERROR, "FTS: unexpected chip id %02x %02x %02x %02x (want %02x %02x)\n",
+            Id[1], Id[2], Id[3], Id[4], FTS_ID0, FTS_ID1));
     return EFI_UNSUPPORTED;
   }
 
   FtsWrite (Reset, sizeof (Reset));
   MicroSecondDelay (10000);
   Status = FtsWaitForReady ();
-  DEBUG ((EFI_D_ERROR, "FTS: reset -> %r\n", Status));
+  DEBUG ((EFI_D_ERROR, "FTS: chip id %02x %02x %02x %02x, reset %r\n",
+          Id[1], Id[2], Id[3], Id[4], Status));
   /* Samsung's driver continues after an error event too; so do we. */
 
   FtsCommand (SLEEPOUT);
@@ -356,8 +363,32 @@ FtsInitChip (
 
   SetMem (St, sizeof (St), 0);
   FtsRead (&StatusReg, 1, St, sizeof (St));
-  DEBUG ((EFI_D_ERROR, "FTS: status %02x %02x %02x %02x\n", St[0], St[1], St[2], St[3]));
+  DEBUG ((EFI_D_INFO, "FTS: status %02x %02x %02x %02x\n", St[0], St[1], St[2], St[3]));
   return EFI_SUCCESS;
+}
+
+/* Why the chip does not answer: line levels, then who answers on the bus. */
+STATIC VOID
+FtsReportNoAnswer (
+  IN EFI_STATUS  Status
+  )
+{
+  UINTN  Address;
+  UINTN  Found = 0;
+
+  DEBUG ((EFI_D_ERROR, "FTS: no answer at 0x%02x after %u power-ons (%r): SDA %u SCL %u IRQ %u VDD_EN %u\n",
+          FTS_I2C_ADDR, POWER_CYCLES, Status,
+          (UINT32)gGpioTlmm->Get (FTS_GPIO_SDA), (UINT32)gGpioTlmm->Get (FTS_GPIO_SCL),
+          (UINT32)gGpioTlmm->Get (FTS_GPIO_IRQ), (UINT32)gGpioTlmm->Get (FTS_GPIO_VDD_EN)));
+
+  DEBUG ((EFI_D_ERROR, "FTS: I2C GPIO %u/%u scan:", FTS_GPIO_SDA, FTS_GPIO_SCL));
+  for (Address = 0x08; Address < 0x78; Address++) {
+    if (!EFI_ERROR (GpioI2cProbe (&mBus, (UINT8)Address))) {
+      DEBUG ((EFI_D_ERROR, " %02x", (UINT32)Address));
+      Found++;
+    }
+  }
+  DEBUG ((EFI_D_ERROR, "%a\n", (Found != 0) ? "" : " nothing answers"));
 }
 
 EFI_STATUS
@@ -367,29 +398,42 @@ FtsTouchDxeInitialize (
   IN EFI_SYSTEM_TABLE  *SystemTable
   )
 {
-  EFI_STATUS  Status;
+  EFI_STATUS  Status = EFI_DEVICE_ERROR;
   EFI_HANDLE  Handle = NULL;
   BOOLEAN     WasOn;
-
-  DEBUG ((EFI_D_ERROR, "N7502 UEFI build 1: buttons, touch, SD card\n"));
-
-  /* Power: GPIO 31 enables the touch supply (fts_vdd_on). */
-  WasOn = gGpioTlmm->Get (FTS_GPIO_VDD_EN) != 0;
-  gGpioTlmm->SetFunction (FTS_GPIO_VDD_EN, 0);
-  gGpioTlmm->SetDriveStrength (FTS_GPIO_VDD_EN, 2);
-  gGpioTlmm->DirectionOutput (FTS_GPIO_VDD_EN, 1);
+  UINTN       Cycle;
 
   /* Interrupt line: input without pull (fts_init_gpio). */
   gGpioTlmm->SetFunction (FTS_GPIO_IRQ, 0);
   gGpioTlmm->SetPull (FTS_GPIO_IRQ, GPIO_PULL_NONE);
   gGpioTlmm->DirectionInput (FTS_GPIO_IRQ);
 
-  GpioI2cInit (&mBus);
+  /* Power: GPIO 31 enables the touch supply (fts_vdd_on), as in fts_init_gpio. */
+  WasOn = gGpioTlmm->Get (FTS_GPIO_VDD_EN) != 0;
+  gGpioTlmm->SetFunction (FTS_GPIO_VDD_EN, 0);
+  gGpioTlmm->SetDriveStrength (FTS_GPIO_VDD_EN, 2);
+  gGpioTlmm->SetPull (FTS_GPIO_VDD_EN, GPIO_PULL_DOWN);
 
-  MicroSecondDelay (WasOn ? 20000 : 220000);
+  for (Cycle = 0; Cycle < POWER_CYCLES; Cycle++) {
+    if (Cycle != 0) {
+      /* Full power cycle: supply off, let it drain, on again. */
+      gGpioTlmm->DirectionOutput (FTS_GPIO_VDD_EN, 0);
+      MicroSecondDelay (100000);
+      WasOn = FALSE;
+    }
+    gGpioTlmm->DirectionOutput (FTS_GPIO_VDD_EN, 1);
+    GpioI2cInit (&mBus);
+    MicroSecondDelay (WasOn ? 20000 : 300000);
 
-  Status = FtsInitChip ();
+    Status = FtsInitChip ();
+    if (Status != EFI_DEVICE_ERROR) {
+      break;
+    }
+  }
   if (EFI_ERROR (Status)) {
+    if (Status == EFI_DEVICE_ERROR) {
+      FtsReportNoAnswer (Status);
+    }
     DEBUG ((EFI_D_ERROR, "FTS: touchscreen not available (%r)\n", Status));
     return Status;
   }
@@ -425,6 +469,7 @@ FtsTouchDxeInitialize (
                   );
   ASSERT_EFI_ERROR (Status);
 
-  DEBUG ((EFI_D_ERROR, "FTS: touchscreen ready (top = up, middle = enter, bottom = down)\n"));
+  DEBUG ((EFI_D_ERROR, "FTS: touch ready%a: tap top = Up, middle = Enter, bottom = Down\n",
+          (Cycle != 0) ? " (after a power cycle)" : ""));
   return EFI_SUCCESS;
 }
