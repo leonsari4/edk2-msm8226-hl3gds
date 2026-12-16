@@ -1,7 +1,8 @@
 ## @file
-#  On-screen touch keyboard of the Samsung SM-N7502 (hl3gds) build, drawn
-#  in the screen log area below the console; opens with the UEFI Shell and
-#  the setup menu.  During boot a tap on the screen sends Enter (Setup).
+#  On-screen touch keyboard of the Samsung SM-N7502 (hl3gds) build, in its
+#  own strip at the bottom of the panel (PcdTouchKeyboardHeight), below the
+#  console; appears with the UEFI Shell and the setup menu.  During boot a
+#  tap on the screen sends Enter (Setup).
 #
 #  SPDX-License-Identifier: BSD-2-Clause-Patent
 ##
@@ -33,7 +34,6 @@
   MemoryAllocationLib
   PcdLib
   PrintLib
-  SerialPortLib
   UefiBootServicesTableLib
   UefiDriverEntryPoint
 
@@ -50,6 +50,7 @@
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferAddress
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferWidth
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferHeight
+  gMSM8909PkgTokenSpaceGuid.PcdTouchKeyboardHeight
 
 [Depex]
   gTouchStateProtocolGuid

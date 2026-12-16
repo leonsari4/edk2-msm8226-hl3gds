@@ -1,21 +1,20 @@
 /** @file
   On-screen touch keyboard of the SM-N7502 build (UEFI Shell, setup menu).
 
-  The keyboard is drawn in the scrolling part of the screen log at the bottom
-  of the panel (FbConGetLogArea); the pinned status rows above it and the
-  console (GOP screen) above them stay as they are.  Touches come from
-  FtsTouchDxe (TOUCH_STATE_PROTOCOL, panel pixels).  Keys go into a queue
-  that the keypad library drains (TOUCH_KEYBOARD_PROTOCOL), so they reach
-  the console and the boot manager's hot keys like the side buttons.
+  The keyboard has its own strip at the bottom of the panel
+  (PcdTouchKeyboardHeight lines): the screen log is at the top of the panel
+  and SimpleFbDxe's GOP screen (console) between them, so the keyboard
+  covers neither.  Touches come from FtsTouchDxe (TOUCH_STATE_PROTOCOL,
+  panel pixels).  Keys go into a queue that the keypad library drains
+  (TOUCH_KEYBOARD_PROTOCOL), so they reach the console and the boot
+  manager's hot keys like the side buttons.
 
   Life cycle
-    boot         the log is shown and the keyboard is closed; a tap anywhere
-                 on the screen sends Enter, which opens the setup menu during
-                 the boot countdown (the Power key does the same)
+    boot         the strip stays empty; a tap anywhere on the screen sends
+                 Enter, which opens the setup menu during the boot countdown
+                 (every button does the same)
     firmware UI  when the UEFI Shell or the setup menu (UiApp) is loaded, or
-                 any boot option starts (ReadyToBoot), the keyboard opens
-    Log key      closes the keyboard and shows the log; a tap on the log opens
-                 the keyboard again
+                 any boot option starts (ReadyToBoot), the keyboard appears
     ExitBootServices  drawing stops
 
   Layout and key handling follow the SM-T550 TouchKeyboardDxe (same author),
@@ -31,7 +30,6 @@
 #include <Library/CacheMaintenanceLib.h>
 #include <Library/DebugLib.h>
 #include <Library/DevicePathLib.h>
-#include <Library/FrameBufferSerialPortLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PcdLib.h>
 #include <Library/PrintLib.h>
@@ -54,6 +52,7 @@
 #define FB_BASE               ((UINTN)FixedPcdGet32 (PcdMipiFrameBufferAddress))
 #define FB_WIDTH              ((UINTN)FixedPcdGet32 (PcdMipiFrameBufferWidth))
 #define FB_HEIGHT             ((UINTN)FixedPcdGet32 (PcdMipiFrameBufferHeight))
+#define KBD_HEIGHT            ((UINTN)FixedPcdGet32 (PcdTouchKeyboardHeight))
 
 #define KBD_ROWS              5
 #define KBD_UNITS_PER_ROW     15
@@ -81,8 +80,7 @@ typedef enum {
   KeyShift,
   KeyCaps,
   KeyCtrl,
-  KeyFn,
-  KeyLog         // close the keyboard, show the log
+  KeyFn
 } KEY_KIND;
 
 typedef struct {
@@ -168,9 +166,8 @@ STATIC CONST KEY_DEF  mRow3[] = {
 STATIC CONST KEY_DEF  mRow4[] = {
   { 2, KeyCtrl, 0,          0,    0, "Ctrl"  },
   { 2, KeyFn,   0,          0,    0, "Fn"    },
-  { 1, KeyLog,  0,          0,    0, "Log"   },
   { 1, KeyChar, L'`',       L'~', 0, NULL    },
-  { 4, KeyChar, L' ',       L' ', 0, "Space" },
+  { 5, KeyChar, L' ',       L' ', 0, "Space" },
   { 1, KeyScan, SCAN_HOME,  0,    0, "Hom"   },
   { 1, KeyScan, SCAN_LEFT,  0,    0, "<"     },
   { 1, KeyScan, SCAN_DOWN,  0,    0, "Dn"    },
@@ -214,7 +211,7 @@ STATIC UINT32   mHeight;
 
 STATIC BOOLEAN  mActive  = TRUE;   // FALSE after ExitBootServices
 STATIC BOOLEAN  mPreBoot = TRUE;   // nothing started by the boot manager yet
-STATIC BOOLEAN  mOpen;             // keyboard drawn, log hidden
+STATIC BOOLEAN  mOpen;             // keyboard drawn and in use
 
 STATIC BOOLEAN  mShift;
 STATIC BOOLEAN  mCaps;
@@ -535,27 +532,8 @@ OpenKeyboard (
   mPressedRow = -1;
   mPressedCol = -1;
 
-  /* The log stops drawing first, then the area is ours. */
-  FbConSetLogHidden (TRUE);
   mOpen = TRUE;
   DrawKeyboard ();
-}
-
-STATIC
-VOID
-CloseKeyboard (
-  VOID
-  )
-{
-  if (!mOpen) {
-    return;
-  }
-
-  mOpen       = FALSE;
-  mPressedRow = -1;
-  mPressedCol = -1;
-  FbConSetLogHidden (FALSE);    // draws the log over the keyboard area
-  DEBUG ((EFI_D_ERROR, "Keyboard: closed; tap this log to open it again\n"));
 }
 
 /* Key under panel pixel (X, Y), if the keyboard is there. */
@@ -631,9 +609,6 @@ PressKey (
     case KeyFn:
       mFn = (BOOLEAN)!mFn;
       DrawKeyboard ();
-      return FALSE;
-    case KeyLog:
-      CloseKeyboard ();
       return FALSE;
 
     case KeyEnter:
@@ -719,7 +694,7 @@ PollTouch (
         PresentKey ((UINTN)Row, (UINTN)Col);
         mRepeat = PressKey ((UINTN)Row, (UINTN)Col);
       }
-      /* Taps above the keyboard (console, status rows) are ignored. */
+      /* Taps above the keyboard (log, console) are ignored. */
     } else if (mPreBoot) {
       /*
        * Boot countdown: a tap anywhere sends Enter, the setup hot key.
@@ -865,8 +840,6 @@ TouchKeyboardDxeInitialize (
 {
   EFI_STATUS  Status;
   EFI_HANDLE  Handle = NULL;
-  UINTN       Top    = 0;
-  UINTN       Height = 0;
 
   Status = gBS->LocateProtocol (&gTouchStateProtocolGuid, NULL, (VOID **)&mTouch);
   if (EFI_ERROR (Status)) {
@@ -874,15 +847,14 @@ TouchKeyboardDxeInitialize (
     return Status;
   }
 
-  if (!FbConGetLogArea (&Top, &Height) || (Height < KBD_ROWS * KBD_MIN_ROW_HEIGHT) ||
-      (Top + Height > FB_HEIGHT)) {
-    DEBUG ((EFI_D_ERROR, "Keyboard: no room below the console, keyboard off\n"));
+  if ((KBD_HEIGHT < KBD_ROWS * KBD_MIN_ROW_HEIGHT) || (KBD_HEIGHT > FB_HEIGHT)) {
+    DEBUG ((EFI_D_ERROR, "Keyboard: no keyboard strip (%u lines), keyboard off\n", (UINT32)KBD_HEIGHT));
     return EFI_UNSUPPORTED;
   }
 
   mWidth      = (UINT32)FB_WIDTH;
-  mTop        = (UINT32)Top;
-  mHeight     = (UINT32)Height;
+  mTop        = (UINT32)(FB_HEIGHT - KBD_HEIGHT);
+  mHeight     = (UINT32)KBD_HEIGHT;
   mBackBuffer = AllocatePool ((UINTN)mWidth * mHeight * sizeof (UINT32));
   if (mBackBuffer == NULL) {
     return EFI_OUT_OF_RESOURCES;

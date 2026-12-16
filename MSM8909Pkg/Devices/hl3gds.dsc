@@ -26,9 +26,13 @@
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleWidth|720
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleHeight|1280
 
-  # Log window at the bottom (FrameBufferSerialPortLib): separator, 6 pinned
-  # status rows (lines 704-847), separator, 17 log rows of 24 px from line
-  # 852.  The on-screen keyboard (TouchKeyboardDxe) uses lines 852-1279
-  # instead of the log while the UEFI Shell or Setup runs.
-  # The GOP screen (boot menu, UEFI Shell) is the 720 x 700 part above it.
-  gMSM8909PkgTokenSpaceGuid.PcdFrameBufferLogHeight|580
+  # Screen split, top to bottom:
+  #   lines    0-463  log window (FrameBufferSerialPortLib): 13 log rows of
+  #                   24 px from the top left corner (0-311), separator,
+  #                   6 pinned status rows (318-461), separator
+  #   lines  464-959  GOP screen of SimpleFbDxe, 720 x 496 = 90 x 26 text
+  #                   (boot logo, setup menu, UEFI Shell)
+  #   lines 960-1279  on-screen keyboard (TouchKeyboardDxe), 5 rows of 64 px
+  # so the log is never covered.
+  gMSM8909PkgTokenSpaceGuid.PcdFrameBufferLogHeight|464
+  gMSM8909PkgTokenSpaceGuid.PcdTouchKeyboardHeight|320

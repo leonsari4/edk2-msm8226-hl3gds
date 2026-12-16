@@ -29,10 +29,15 @@ typedef struct {
 
 EFI_HII_IMAGE_EX_PROTOCOL *mHiiImageEx;
 EFI_HII_HANDLE            mHiiHandle;
+//
+// At the top of the GOP screen: the boot countdown text and progress bar
+// (BootLogoLib) use the bottom 40 lines, and the GOP screen of the SM-N7502
+// build is only 496 lines high, so a centered 452-line logo would be cut.
+//
 LOGO_ENTRY                mLogos[] = {
   {
     IMAGE_TOKEN (IMG_LOGO),
-    EdkiiPlatformLogoDisplayAttributeCenter,
+    EdkiiPlatformLogoDisplayAttributeCenterTop,
     0,
     0
   }

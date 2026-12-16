@@ -226,13 +226,30 @@ SimpleFbDxeInitialize
     UINT32              MipiFrameBufferHeight   = FixedPcdGet32(PcdMipiFrameBufferHeight);
 
     /*
-     * The bottom PcdFrameBufferLogHeight lines are the log window of
-     * FrameBufferSerialPortLib: the GOP screen ends above it, so the
-     * console never draws over the log (and the log never over the console).
+     * The panel is split, top to bottom: the log window of
+     * FrameBufferSerialPortLib (PcdFrameBufferLogHeight lines), the GOP
+     * screen, the on-screen keyboard strip of TouchKeyboardDxe
+     * (PcdTouchKeyboardHeight lines).  So the console never draws over the
+     * log or the keys, and they never over the console.
+     * GraphicsConsoleDxe needs room for 80 x 25 characters of 8 x 19 pixels
+     * (it ASSERTs that); without it the GOP screen is the whole panel.
      */
-    if (FixedPcdGet32(PcdFrameBufferLogHeight) < MipiFrameBufferHeight)
+    UINT32 GopTopLine     = 0;
+    UINT32 LogHeight      = FixedPcdGet32(PcdFrameBufferLogHeight);
+    UINT32 KeyboardHeight = FixedPcdGet32(PcdTouchKeyboardHeight);
+
+    if ((LogHeight < MipiFrameBufferHeight) &&
+        (KeyboardHeight < MipiFrameBufferHeight - LogHeight) &&
+        (MipiFrameBufferHeight - LogHeight - KeyboardHeight >= 25 * 19) &&
+        (MipiFrameBufferWidth >= 80 * 8))
     {
-        MipiFrameBufferHeight -= FixedPcdGet32(PcdFrameBufferLogHeight);
+        GopTopLine = LogHeight;
+        MipiFrameBufferHeight -= LogHeight + KeyboardHeight;
+    }
+    else
+    {
+        DEBUG((EFI_D_ERROR, "SimpleFbDxe: log %u + keyboard %u lines leave no 80x25 screen, using the whole panel\n",
+               LogHeight, KeyboardHeight));
     }
 
     /* Sanity check */
@@ -282,7 +299,7 @@ SimpleFbDxeInitialize
     /* SimpleFB runs on a8r8g8b8 (VIDEO_BPP32) for arm Lumia devices */
     UINT32 LineLength = MipiFrameBufferWidth * VNBYTES(VIDEO_BPP32);
     UINT32 FrameBufferSize = LineLength * MipiFrameBufferHeight;
-    UINT32 FrameBufferAddress = MipiFrameBufferAddr;
+    UINT32 FrameBufferAddress = MipiFrameBufferAddr + GopTopLine * LineLength;
 
     mDisplay.Mode->Info->PixelsPerScanLine = MipiFrameBufferWidth;
     mDisplay.Mode->Info->PixelFormat = PixelRedGreenBlueReserved8BitPerColor;

@@ -52,8 +52,10 @@
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferPixelBpp|32|UINT32|0x0000a403
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleWidth|720|UINT32|0x0000a404
   gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferVisibleHeight|1280|UINT32|0x0000a405 
-  # Height of the log window at the bottom of the panel (0 = no log, full-screen GOP)
+  # Height of the log window at the top of the panel (0 = no log, full-screen GOP)
   gMSM8909PkgTokenSpaceGuid.PcdFrameBufferLogHeight|0|UINT32|0x0000a406
+  # Lines at the bottom of the panel for the on-screen keyboard (0 = none)
+  gMSM8909PkgTokenSpaceGuid.PcdTouchKeyboardHeight|0|UINT32|0x0000a407
   gArmPlatformTokenSpaceGuid.PcdSystemMemoryUefiRegionSize|0x00D00000|UINT32|0x00000036 #0x00800000
   gArmPlatformTokenSpaceGuid.PcdCPUCorePrimaryStackSize|0x10000|UINT32|0x00000038
   gArmPlatformTokenSpaceGuid.PcdCPUCoreSecondaryStackSize|0x10000|UINT32|0x00000039

@@ -1,15 +1,17 @@
 /*
- * SerialPortLib that draws the log into a window at the bottom of the panel.
+ * SerialPortLib that draws the log into a window at the top of the panel.
  *
- * Layout of the window (see <Library/FrameBufferSerialPortLib.h>):
- *   separator, FBCON_STATUS_ROWS pinned status rows, separator,
- *   scrolling log rows (newest line at the bottom).
+ * Layout of the window (see <Library/FrameBufferSerialPortLib.h>), from the
+ * top left corner down:
+ *   scrolling log rows (newest line at the bottom), separator,
+ *   FBCON_STATUS_ROWS pinned status rows, separator.
+ * The GOP screen (SimpleFbDxe) starts below the window and the on-screen
+ * keyboard has its own strip at the bottom of the panel, so nothing else
+ * ever draws over the log.
  *
  * Every module (PrePi, DxeCore, each driver) links its own copy of this
  * library, so the cursor, the log text and the status rows are kept in
- * FBCON_SHARED_STATE, where all copies see the same data.  The text is kept
- * so that the scrolling area can be lent to the on-screen keyboard and drawn
- * again when the keyboard is closed.
+ * FBCON_SHARED_STATE, where all copies see the same data.
  *
  * All frame buffer and shared state accesses are aligned: PrePi prints
  * before the MMU is on, when unaligned accesses to memory would fault.
@@ -45,15 +47,24 @@
 #define FB_WIDTH       ((UINTN)FixedPcdGet32 (PcdMipiFrameBufferWidth))
 #define FB_HEIGHT      ((UINTN)FixedPcdGet32 (PcdMipiFrameBufferHeight))
 #define FB_BPP         ((UINTN)FixedPcdGet32 (PcdMipiFrameBufferPixelBpp))
+/*
+ * The window is panel lines [0, LOG_HEIGHT):
+ *   [TEXT_TOP, ...)                    log rows
+ *   [SEPARATOR_TOP, +SEPARATOR_HEIGHT) separator
+ *   [STATUS_TOP, STATUS_BOTTOM)        status rows
+ *   [STATUS_BOTTOM, LOG_HEIGHT)        separator (the GOP screen follows)
+ * Only valid once LogUsable () said so.
+ */
 #define LOG_HEIGHT     ((UINTN)FixedPcdGet32 (PcdFrameBufferLogHeight))
-#define LOG_TOP        (FB_HEIGHT - LOG_HEIGHT)
-#define STATUS_TOP     (LOG_TOP + SEPARATOR_HEIGHT + TEXT_GAP)
-#define STATUS_BOTTOM  (STATUS_TOP + FBCON_STATUS_ROWS * CELL_HEIGHT)
-#define TEXT_TOP       (STATUS_BOTTOM + SEPARATOR_HEIGHT + TEXT_GAP)
-/* smallest window: header, the status rows, separator and one log row */
-#define LOG_HEIGHT_MIN ((TEXT_TOP - LOG_TOP) + CELL_HEIGHT)
+#define TEXT_TOP       0
+#define STATUS_BOTTOM  (LOG_HEIGHT - SEPARATOR_HEIGHT)
+#define STATUS_TOP     (STATUS_BOTTOM - FBCON_STATUS_ROWS * CELL_HEIGHT)
+#define SEPARATOR_TOP  (STATUS_TOP - TEXT_GAP - SEPARATOR_HEIGHT)
+/* smallest window: one log row, both separators and the status rows */
+#define LOG_HEIGHT_MIN (CELL_HEIGHT + TEXT_GAP + 2 * SEPARATOR_HEIGHT + TEXT_GAP + \
+                        FBCON_STATUS_ROWS * CELL_HEIGHT)
 #define LOG_COLUMNS    MIN (FB_WIDTH / CELL_WIDTH, (UINTN)FBCON_COLUMNS_MAX)
-#define LOG_ROWS       MIN ((FB_HEIGHT - TEXT_TOP) / CELL_HEIGHT, (UINTN)FBCON_LOG_ROWS_MAX)
+#define LOG_ROWS       MIN ((SEPARATOR_TOP - TEXT_GAP - TEXT_TOP) / CELL_HEIGHT, (UINTN)FBCON_LOG_ROWS_MAX)
 
 #define mShared  ((volatile FBCON_SHARED_STATE *)(UINTN)FBCON_SHARED_STATE_ADDR)
 
@@ -80,15 +91,6 @@ LogUsable (
                    (LOG_HEIGHT <= FB_HEIGHT) &&
                    (LOG_HEIGHT >= LOG_HEIGHT_MIN) &&
                    (LOG_COLUMNS > 0));
-}
-
-STATIC
-BOOLEAN
-LogVisible (
-  VOID
-  )
-{
-  return (BOOLEAN)((mShared->Flags & FBCON_FLAG_LOG_HIDDEN) == 0);
 }
 
 STATIC
@@ -300,22 +302,6 @@ AsciiLength (
   return Length;
 }
 
-/* Draw all kept log rows (the area must belong to the log). */
-STATIC
-VOID
-RedrawLog (
-  VOID
-  )
-{
-  UINTN  Row;
-
-  FillRows (TEXT_TOP, FB_HEIGHT, COLOR_BACKGROUND);
-  for (Row = 0; Row < LOG_ROWS; Row++) {
-    DrawTextRow (LogRowTop (Row), mShared->Text[Row], mShared->RowColor[Row]);
-  }
-  FlushRows (TEXT_TOP, FB_HEIGHT);
-}
-
 /*
  * Empty window: separators, placeholder status rows, empty log; cursor to
  * the first log row.
@@ -328,11 +314,10 @@ LogReset (
 {
   UINTN  Row;
 
-  FillRows (LOG_TOP, LOG_TOP + SEPARATOR_HEIGHT, COLOR_SEPARATOR);
-  FillRows (LOG_TOP + SEPARATOR_HEIGHT, STATUS_BOTTOM, COLOR_BACKGROUND);
-  FillRows (STATUS_BOTTOM, STATUS_BOTTOM + SEPARATOR_HEIGHT, COLOR_SEPARATOR);
-  FillRows (STATUS_BOTTOM + SEPARATOR_HEIGHT, FB_HEIGHT, COLOR_BACKGROUND);
-  FlushRows (LOG_TOP, FB_HEIGHT);
+  FillRows (0, LOG_HEIGHT, COLOR_BACKGROUND);
+  FillRows (SEPARATOR_TOP, SEPARATOR_TOP + SEPARATOR_HEIGHT, COLOR_SEPARATOR);
+  FillRows (STATUS_BOTTOM, LOG_HEIGHT, COLOR_SEPARATOR);
+  FlushRows (0, LOG_HEIGHT);
 
   for (Row = 0; Row < FBCON_LOG_ROWS_MAX; Row++) {
     ClearTextRow (mShared->Text[Row]);
@@ -392,10 +377,6 @@ ScrollUp (
   ClearTextRow (mShared->Text[LOG_ROWS - 1]);
   mShared->RowColor[LOG_ROWS - 1] = COLOR_TEXT;
 
-  if (!LogVisible ()) {
-    return;
-  }
-
   Dst   = PixelAddress (0, LogRowTop (0));
   Src   = PixelAddress (0, LogRowTop (1));
   Count = (LOG_ROWS - 1) * CELL_HEIGHT * FB_WIDTH;
@@ -417,9 +398,7 @@ NewLine (
 {
   UINT32  Row = mShared->Row;
 
-  if (LogVisible ()) {
-    FlushRows (LogRowTop (Row), LogRowTop (Row + 1));
-  }
+  FlushRows (LogRowTop (Row), LogRowTop (Row + 1));
   mShared->Column = 0;
 
   if (Row + 1 < LOG_ROWS) {
@@ -427,10 +406,8 @@ NewLine (
     mShared->Row = Row;
     ClearTextRow (mShared->Text[Row]);
     mShared->RowColor[Row] = COLOR_TEXT;
-    if (LogVisible ()) {
-      FillRows (LogRowTop (Row), LogRowTop (Row + 1), COLOR_BACKGROUND);
-      FlushRows (LogRowTop (Row), LogRowTop (Row + 1));
-    }
+    FillRows (LogRowTop (Row), LogRowTop (Row + 1), COLOR_BACKGROUND);
+    FlushRows (LogRowTop (Row), LogRowTop (Row + 1));
   } else {
     ScrollUp ();
   }
@@ -474,9 +451,7 @@ PutChar (
   Column = mShared->Column;
   mShared->Text[Row][Column] = Char;
   mShared->RowColor[Row]     = Color;
-  if (LogVisible ()) {
-    DrawGlyph (Column * CELL_WIDTH, LogRowTop (Row), Char, Color);
-  }
+  DrawGlyph (Column * CELL_WIDTH, LogRowTop (Row), Char, Color);
   mShared->Column = Column + 1;
 }
 
@@ -515,9 +490,7 @@ WriteColored (
     for (Index = Start; Index < NumberOfBytes; Index++) {
       PutChar ((CHAR8)Buffer[Index], Color);
     }
-    if (LogVisible ()) {
-      FlushRows (LogRowTop (mShared->Row), LogRowTop (mShared->Row + 1));
-    }
+    FlushRows (LogRowTop (mShared->Row), LogRowTop (mShared->Row + 1));
   }
 
   if (InterruptState) {
@@ -555,44 +528,6 @@ ResetFb (
   ArmDisableInterrupts ();
   if (LogUsable ()) {
     LogReset ();
-  }
-  if (InterruptState) {
-    ArmEnableInterrupts ();
-  }
-}
-
-BOOLEAN
-EFIAPI
-FbConGetLogArea (
-  OUT UINTN  *Top,
-  OUT UINTN  *Height
-  )
-{
-  if (!LogUsable () || (Top == NULL) || (Height == NULL)) {
-    return FALSE;
-  }
-
-  *Top    = TEXT_TOP;
-  *Height = FB_HEIGHT - TEXT_TOP;
-  return TRUE;
-}
-
-VOID
-EFIAPI
-FbConSetLogHidden (
-  IN BOOLEAN  Hidden
-  )
-{
-  UINTN  InterruptState = ArmGetInterruptState ();
-
-  ArmDisableInterrupts ();
-  if (LogReady ()) {
-    if (Hidden) {
-      mShared->Flags |= FBCON_FLAG_LOG_HIDDEN;
-    } else {
-      mShared->Flags &= ~(UINT32)FBCON_FLAG_LOG_HIDDEN;
-      RedrawLog ();
-    }
   }
   if (InterruptState) {
     ArmEnableInterrupts ();

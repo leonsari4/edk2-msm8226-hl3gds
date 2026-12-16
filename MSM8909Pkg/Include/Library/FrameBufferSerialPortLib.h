@@ -4,24 +4,24 @@
 /*
  * Screen log of the SM-N7502 build.
  *
- * The bottom PcdFrameBufferLogHeight pixels of the panel belong to the log
- * (SimpleFbDxe reports only the part above it as the GOP screen, so the
- * console never draws there):
- *
- *   separator line
- *   FBCON_STATUS_ROWS pinned status rows, one per subsystem; they never
- *   scroll, so the result of every driver stays visible
- *   separator line
- *   scrolling log: DEBUG output of every module, newest line at the bottom
+ * The panel is split, top to bottom:
+ *   PcdFrameBufferLogHeight lines: this log window, from the top left
+ *     corner down:
+ *       scrolling log: DEBUG output of every module, newest line at the
+ *       bottom of the log rows
+ *       separator line
+ *       FBCON_STATUS_ROWS pinned status rows, one per subsystem; they never
+ *       scroll, so the result of every driver stays visible
+ *       separator line
+ *   the GOP screen of SimpleFbDxe (console, setup menu, UEFI Shell)
+ *   PcdTouchKeyboardHeight lines: the on-screen keyboard (TouchKeyboardDxe)
+ * so the console and the keyboard never draw over the log.
  *
  * PrePi, DxeCore and every driver link their own copy of this library.  All
  * state therefore lives in memory shared by all of them: the last page of
  * the "Display Reserved" region (DeviceMemoryMap.h), after the frame buffer.
  * PrePi clears that region before the first log line, which also clears
  * the magic, so each boot starts with an empty log.
- *
- * The log text is kept there too, so the scrolling area can be lent to the
- * on-screen keyboard (FbConSetLogHidden) and drawn again afterwards.
  */
 #define FBCON_SHARED_STATE_ADDR  0x00BFF000
 #define FBCON_SHARED_MAGIC       0x324E4346 /* 'FCN2' */
@@ -58,14 +58,11 @@
 #define FBCON_STATUS(Row)        "\x1E" Row
 #define FBCON_STATUS_ONLY(Row)   "\x1F" Row
 
-/* Flags */
-#define FBCON_FLAG_LOG_HIDDEN    0x00000001  /* the keyboard owns the log area */
-
 typedef struct _FBCON_SHARED_STATE {
   UINT32  Magic;
   UINT32  Column;    /* next character cell in the current log row */
   UINT32  Row;       /* current log row, 0 = top row of the scrolling area */
-  UINT32  Flags;     /* FBCON_FLAG_* */
+  UINT32  Flags;     /* none defined yet, 0 */
   UINT32  RowColor[FBCON_LOG_ROWS_MAX];
   UINT32  StatusColor[FBCON_STATUS_ROWS];
   /* characters of the log rows and status rows, 0 = empty cell */
@@ -82,28 +79,5 @@ SerialPortWriteCritical
 	IN UINT8     *Buffer,
 	IN UINTN     NumberOfBytes
 );
-
-/*
- * Pixel rows [*Top, *Top + *Height) of the scrolling log area, the full
- * panel width.  FALSE if there is no log window.
- */
-BOOLEAN
-EFIAPI
-FbConGetLogArea (
-  OUT UINTN  *Top,
-  OUT UINTN  *Height
-  );
-
-/*
- * TRUE: stop drawing the scrolling log; the caller (on-screen keyboard)
- * draws in that area now.  New lines are still kept.
- * FALSE: the area belongs to the log again; it is cleared and the kept
- * lines are drawn.
- */
-VOID
-EFIAPI
-FbConSetLogHidden (
-  IN BOOLEAN  Hidden
-  );
 
 #endif
