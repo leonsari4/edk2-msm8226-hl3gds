@@ -18,8 +18,12 @@
                    high nibble finger id; x = b1 | (b2 & 0x0F) << 8,
                    y = b2 >> 4 | b3 << 4 (0..720 x 0..1280, panel pixels)
 
-  Produces EFI_ABSOLUTE_POINTER_PROTOCOL and TOUCH_STATE_PROTOCOL (used by
-  the keypad's touch zones to drive the boot menu).
+  Produces EFI_ABSOLUTE_POINTER_PROTOCOL and TOUCH_STATE_PROTOCOL (read by
+  TouchKeyboardDxe: on-screen keyboard, tap = Enter during boot).
+
+  The result is shown in the pinned "Touch" status row of the screen log;
+  after that, every touch updates the row (count and position), so a photo
+  shows at once whether the touchscreen works.
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -28,6 +32,7 @@
 #include <Library/LKEnvLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
+#include <Library/FrameBufferSerialPortLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
@@ -68,7 +73,7 @@
 
 #define POLL_100NS            (20 * 10000)  /* 20 ms */
 #define POLL_FORCE_READ_EVERY 25            /* read the FIFO every 0.5 s even without IRQ */
-#define LOG_TOUCHES           6             /* touches printed on screen, for testing */
+#define LOG_TOUCHES           3             /* touches also printed in the log */
 #define LOG_OTHER_EVENTS      3             /* non-touch events printed on screen */
 #define POWER_CYCLES          3             /* power-on attempts before giving up */
 
@@ -90,6 +95,9 @@ STATIC UINTN         mOtherLogged;
 STATIC BOOLEAN       mPressLatch;
 STATIC UINT32        mLatchX;
 STATIC UINT32        mLatchY;
+STATIC UINT32        mTouchCount;      /* finger-down events, for the status row */
+STATIC UINT8         mChipId[4];
+STATIC EFI_STATUS    mResetStatus;
 
 STATIC EFI_ABSOLUTE_POINTER_MODE      mMode;
 STATIC EFI_ABSOLUTE_POINTER_PROTOCOL  mAbsPointer;
@@ -186,9 +194,14 @@ FtsHandleEvent (
       }
     }
 
-    if (EventId == EVENTID_ENTER_POINTER && mLogged < LOG_TOUCHES) {
-      mLogged++;
-      DEBUG ((EFI_D_ERROR, "FTS: touch %u at x=%u y=%u\n", Finger, X, Y));
+    if (EventId == EVENTID_ENTER_POINTER) {
+      mTouchCount++;
+      DEBUG ((EFI_D_ERROR, FBCON_STATUS_ONLY (FBCON_ROW_TOUCH) "Touch: OK - %u touches seen, last x=%u y=%u\n",
+              mTouchCount, X, Y));
+      if (mLogged < LOG_TOUCHES) {
+        mLogged++;
+        DEBUG ((EFI_D_ERROR, "FTS: touch %u at x=%u y=%u\n", Finger, X, Y));
+      }
     }
   } else if (EventId == EVENTID_LEAVE_POINTER) {
     mActiveMask &= (UINT16)~(1 << Finger);
@@ -342,14 +355,16 @@ FtsInitChip (
     return Status;
   }
   if (Id[1] != FTS_ID0 || Id[2] != FTS_ID1) {
-    DEBUG ((EFI_D_ERROR, "FTS: unexpected chip id %02x %02x %02x %02x (want %02x %02x)\n",
+    DEBUG ((EFI_D_ERROR, FBCON_STATUS_WARN (FBCON_ROW_TOUCH) "Touch: unexpected chip id %02x %02x %02x %02x (want %02x %02x)\n",
             Id[1], Id[2], Id[3], Id[4], FTS_ID0, FTS_ID1));
     return EFI_UNSUPPORTED;
   }
+  CopyMem (mChipId, &Id[1], sizeof (mChipId));
 
   FtsWrite (Reset, sizeof (Reset));
   MicroSecondDelay (10000);
   Status = FtsWaitForReady ();
+  mResetStatus = Status;
   DEBUG ((EFI_D_ERROR, "FTS: chip id %02x %02x %02x %02x, reset %r\n",
           Id[1], Id[2], Id[3], Id[4], Status));
   /* Samsung's driver continues after an error event too; so do we. */
@@ -367,28 +382,49 @@ FtsInitChip (
   return EFI_SUCCESS;
 }
 
-/* Why the chip does not answer: line levels, then who answers on the bus. */
+/*
+ * Why the chip does not answer: line levels, then who answers on the bus.
+ * Also shown in the pinned status row.
+ */
+#define SCAN_SHOWN_MAX  4
+
 STATIC VOID
 FtsReportNoAnswer (
   IN EFI_STATUS  Status
   )
 {
-  UINTN  Address;
-  UINTN  Found = 0;
+  UINTN   Address;
+  UINTN   Found = 0;
+  UINT32  Sda   = (UINT32)gGpioTlmm->Get (FTS_GPIO_SDA);
+  UINT32  Scl   = (UINT32)gGpioTlmm->Get (FTS_GPIO_SCL);
+  UINT32  Irq   = (UINT32)gGpioTlmm->Get (FTS_GPIO_IRQ);
+  UINT32  Vdd   = (UINT32)gGpioTlmm->Get (FTS_GPIO_VDD_EN);
+  CHAR8   Bus[32];
+  UINTN   Length;
 
   DEBUG ((EFI_D_ERROR, "FTS: no answer at 0x%02x after %u power-ons (%r): SDA %u SCL %u IRQ %u VDD_EN %u\n",
-          FTS_I2C_ADDR, POWER_CYCLES, Status,
-          (UINT32)gGpioTlmm->Get (FTS_GPIO_SDA), (UINT32)gGpioTlmm->Get (FTS_GPIO_SCL),
-          (UINT32)gGpioTlmm->Get (FTS_GPIO_IRQ), (UINT32)gGpioTlmm->Get (FTS_GPIO_VDD_EN)));
+          FTS_I2C_ADDR, POWER_CYCLES, Status, Sda, Scl, Irq, Vdd));
 
+  Bus[0] = '\0';
   DEBUG ((EFI_D_ERROR, "FTS: I2C GPIO %u/%u scan:", FTS_GPIO_SDA, FTS_GPIO_SCL));
   for (Address = 0x08; Address < 0x78; Address++) {
     if (!EFI_ERROR (GpioI2cProbe (&mBus, (UINT8)Address))) {
       DEBUG ((EFI_D_ERROR, " %02x", (UINT32)Address));
+      if (Found < SCAN_SHOWN_MAX) {
+        Length = AsciiStrLen (Bus);
+        AsciiSPrint (&Bus[Length], sizeof (Bus) - Length, " %02x", (UINT32)Address);
+      }
       Found++;
     }
   }
   DEBUG ((EFI_D_ERROR, "%a\n", (Found != 0) ? "" : " nothing answers"));
+
+  if (Found > SCAN_SHOWN_MAX) {
+    Length = AsciiStrLen (Bus);
+    AsciiSPrint (&Bus[Length], sizeof (Bus) - Length, " +%u", (UINT32)(Found - SCAN_SHOWN_MAX));
+  }
+  DEBUG ((EFI_D_ERROR, FBCON_STATUS_WARN (FBCON_ROW_TOUCH) "Touch: no answer; SDA%u SCL%u IRQ%u VDD%u; bus:%a\n",
+          Sda, Scl, Irq, Vdd, (Found != 0) ? Bus : " none"));
 }
 
 EFI_STATUS
@@ -433,6 +469,8 @@ FtsTouchDxeInitialize (
   if (EFI_ERROR (Status)) {
     if (Status == EFI_DEVICE_ERROR) {
       FtsReportNoAnswer (Status);
+    } else if (Status != EFI_UNSUPPORTED) {
+      DEBUG ((EFI_D_ERROR, FBCON_STATUS_WARN (FBCON_ROW_TOUCH) "Touch: not available (%r)\n", Status));
     }
     DEBUG ((EFI_D_ERROR, "FTS: touchscreen not available (%r)\n", Status));
     return Status;
@@ -469,7 +507,13 @@ FtsTouchDxeInitialize (
                   );
   ASSERT_EFI_ERROR (Status);
 
-  DEBUG ((EFI_D_ERROR, "FTS: touch ready%a: tap top = Up, middle = Enter, bottom = Down\n",
-          (Cycle != 0) ? " (after a power cycle)" : ""));
+  DEBUG ((EFI_D_ERROR, "FTS: touch ready%a\n", (Cycle != 0) ? " (after a power cycle)" : ""));
+  if (mResetStatus == EFI_SUCCESS) {
+    DEBUG ((EFI_D_ERROR, FBCON_STATUS (FBCON_ROW_TOUCH) "Touch: ready (chip %02x %02x %02x %02x), touch the screen to test\n",
+            mChipId[0], mChipId[1], mChipId[2], mChipId[3]));
+  } else {
+    DEBUG ((EFI_D_ERROR, FBCON_STATUS_WARN (FBCON_ROW_TOUCH) "Touch: chip %02x %02x, reset %r; touch to test\n",
+            mChipId[0], mChipId[1], mResetStatus));
+  }
   return EFI_SUCCESS;
 }

@@ -27,10 +27,25 @@
  * The controller is handed to EhciDxe (with the ChipIdea quirks) through
  * NonDiscoverablePciDeviceDxe; UsbBusDxe, UsbKbDxe and UsbMassStorageDxe
  * then provide keyboards and USB sticks.
+ *
+ * Build 3 (build 2 set the boost bit, but no 5V reached the port) adds what
+ * the stock kernel does around the boost:
+ *   sm5502_reg_init()                  CHGPUMP_SET = 00, TIMING_SET1 = 04,
+ *                                      interrupt masks
+ *   smb358_charger_function_control()  THERM_CONTROL_A = F0 (thermistor
+ *                                      monitor off), OTHER_CONTROL_A = 11,
+ *                                      OTG_TLIM = 3F, before otg_control()
+ *   qcom,charging-disabled (stock DT)  PM8226 charger off and running on the
+ *                                      battery, so it cannot load the boost
+ * and Samsung's order: MUIC route first, then the boost.  The SMB358 and
+ * PM8226 registers changed for OTG are restored when the adapter goes.
+ * The result is shown in the pinned "USB OTG" status row; the registers
+ * that tell where the 5V stops are printed after every switch-on.
  */
 
 #include <PiDxe.h>
 #include <Library/LKEnvLib.h>
+#include <Library/FrameBufferSerialPortLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/IoLib.h>
 #include <Library/TimerLib.h>
@@ -50,6 +65,20 @@
 #define LDO_VSET                   0x41
 #define LDO_ENABLE                 0x46
 #define   LDO_ENABLE_BIT           0x80
+
+/* PM8226 internal charger (SPMI SID 0; stock DT qcom,charger: chgr@1000,
+   bat-if@1200, usb-chgpth@1300; registers from qpnp-charger.c) */
+#define PM_CHGR_BASE               0x01000
+#define PM_BAT_IF_BASE             0x01200
+#define PM_USB_CHGPTH_BASE         0x01300
+#define PM_PERPH_SUBTYPE           0x05
+#define PM_INT_RT_STS              0x10
+#define PM_CHGR_CHG_CTRL           0x49
+#define   PM_CHGR_CHG_EN           BIT7
+#define   PM_CHGR_ON_BAT_FORCE     BIT0
+#define   PM_BATT_PRES             BIT0 /* BAT_IF INT_RT_STS */
+#define PM_USB_CHGPTH_STATUS       0x09
+#define   PM_USB_VALID             BIT7
 
 /* Bit-banged I2C bus i2c@15 (stock DT) */
 #define PMIC_I2C_SDA               4
@@ -77,6 +106,15 @@
 #define SM5502_IDLE_SW1            0x00 /* SW_ALL_OPEN */
 #define SM5502_IDLE_SW2            0x00
 #define SM5502_IDLE_CONTROL        0x1E /* automatic switching */
+/* sm5502_reg_init() (its CONTROL write is left to the routing above) */
+#define SM5502_INT_MASK1           0x05
+#define SM5502_INT_MASK2           0x06
+#define SM5502_TIMING_SET1         0x08
+#define SM5502_CHGPUMP_SET         0x3A
+#define SM5502_INIT_INT_MASK1      0x5C
+#define SM5502_INIT_INT_MASK2      0x20
+#define SM5502_INIT_TIMING_SET1    0x04 /* ID ADC detection time 300 ms */
+#define SM5502_INIT_CHGPUMP_SET    0x00
 
 /* SMB358 charger, drivers/battery/smb358_charger.c + smb358_charger.h */
 #define SMB358_ADDR                0x6A
@@ -88,6 +126,14 @@
 #define   SMB358_CMDA_OTG_EN       BIT4
 #define SMB358_COMMAND_B           0x31
 #define SMB358_STATUS_A            0x3B
+#define SMB358_THERM_CONTROL_A     0x07
+/* smb358_charger_function_control() with a cable that is not the battery
+   (OTG included), before smb358_charger_otg_control() */
+#define SMB358_OTG_THERM_A         0xF0 /* thermistor monitor off */
+#define SMB358_OTG_OTHER_A         0x11 /* RID off, OTG by I2C, SYSOK 2.5 V */
+#define SMB358_OTG_TLIM_START      0x3F
+#define SMB358_OTG_TLIM_LIMIT      0x0C /* OTG current limit; 00 = 250 mA */
+#define SMB358_OTG_TLIM_500MA      0x84
 
 #define GCC_USB_HS_BCR                 0xFC400480
 
@@ -170,6 +216,25 @@ STATIC EFI_EVENT     mOtgMonitorEvent;
 STATIC EFI_EVENT     mUsbStatusEvent;
 STATIC UINT8         mLastAdc = 0xFF;
 STATIC BOOLEAN       mAdcHandled;
+STATIC BOOLEAN       mMuicOtg;          /* D+/D-/VBUS routed for OTG */
+STATIC BOOLEAN       mControllerReady;  /* clocks on: PORTSC can be read */
+STATIC BOOLEAN       mControllerFailed;
+STATIC EFI_STATUS    mBoostStatus = EFI_SUCCESS;
+STATIC BOOLEAN       mPortVbus;         /* MUIC sees 5V at the connector */
+STATIC BOOLEAN       mPmicChecked;
+STATIC BOOLEAN       mPmicOk;
+STATIC BOOLEAN       mPmicHeld;
+STATIC UINT8         mPmicChgCtrl;      /* CHG_CTRL before OTG */
+STATIC BOOLEAN       mSmbSaved;
+STATIC UINT8         mSmbSave[5];
+STATIC CHAR8         mUsbRow[FBCON_COLUMNS_MAX];
+
+/* SMB358 registers changed for OTG: saved before, written back in this
+   order afterwards (the non-volatile ones while writes are still allowed) */
+STATIC CONST UINT8   mSmbSaveRegs[5] = {
+  SMB358_OTG_TLIM_THERM, SMB358_OTHER_CONTROL_A, SMB358_THERM_CONTROL_A,
+  SMB358_COMMAND_B, SMB358_COMMAND_A
+};
 
 STATIC BOOLEAN
 WaitClear (
@@ -241,6 +306,38 @@ UlpiRead (
   return Val;
 }
 
+/*
+ * PMIC registers.  The keypad reads the power key through the same SPMI
+ * arbiter from a TPL_NOTIFY timer; at TPL_NOTIFY here the two transactions
+ * cannot interleave.
+ */
+STATIC UINT8
+PmRead (
+  IN UINT32  Addr
+  )
+{
+  EFI_TPL OldTpl;
+  UINT8   Val;
+
+  OldTpl = gBS->RaiseTPL(TPL_NOTIFY);
+  Val    = gPm8x41->pm8x41_reg_read(Addr);
+  gBS->RestoreTPL(OldTpl);
+  return Val;
+}
+
+STATIC VOID
+PmWrite (
+  IN UINT32  Addr,
+  IN UINT8   Val
+  )
+{
+  EFI_TPL OldTpl;
+
+  OldTpl = gBS->RaiseTPL(TPL_NOTIFY);
+  gPm8x41->pm8x41_reg_write(Addr, Val);
+  gBS->RestoreTPL(OldTpl);
+}
+
 /* Read-only report of a PHY supply; switch it on if it is off. */
 STATIC VOID
 CheckPhySupply (
@@ -248,18 +345,18 @@ CheckPhySupply (
   IN UINT32       Ldo
   )
 {
-  UINT8 St   = gPm8x41->pm8x41_reg_read(Ldo + LDO_STATUS);
-  UINT8 En   = gPm8x41->pm8x41_reg_read(Ldo + LDO_ENABLE);
-  UINT8 Vset = gPm8x41->pm8x41_reg_read(Ldo + LDO_VSET);
+  UINT8 St   = PmRead(Ldo + LDO_STATUS);
+  UINT8 En   = PmRead(Ldo + LDO_ENABLE);
+  UINT8 Vset = PmRead(Ldo + LDO_VSET);
 
   DEBUG((EFI_D_INFO, "UsbOtg: %a status %02x enable %02x vset %02x\n", Name, St, En, Vset));
   if (En & LDO_ENABLE_BIT) {
     return;
   }
 
-  gPm8x41->pm8x41_reg_write(Ldo + LDO_ENABLE, En | LDO_ENABLE_BIT);
+  PmWrite(Ldo + LDO_ENABLE, En | LDO_ENABLE_BIT);
   MicroSecondDelay(1000);
-  En = gPm8x41->pm8x41_reg_read(Ldo + LDO_ENABLE);
+  En = PmRead(Ldo + LDO_ENABLE);
   DEBUG((EFI_D_ERROR, "UsbOtg: %a was off, enable now %02x%a\n", Name, En,
          (En & LDO_ENABLE_BIT) ? "" : " (write refused: RPM owns it)"));
 }
@@ -387,37 +484,169 @@ RouteMuic (
     }
   }
 
+  if (!EFI_ERROR(Status)) {
+    mMuicOtg = Otg;
+  } else {
+    DEBUG((EFI_D_ERROR, "UsbOtg: MUIC %a routing failed: %r\n", Otg ? "OTG" : "idle", Status));
+  }
+
   MicroSecondDelay(10000);
   DumpMuic(Otg ? "otg " : "idle");
   return Status;
 }
 
+/* sm5502_reg_init(), except CONTROL: switching is set when an adapter is seen */
+STATIC VOID
+MuicInit (
+  VOID
+  )
+{
+  UINT8      Pump   = 0xEE;
+  UINT8      Timing = 0xEE;
+  EFI_STATUS Status;
+
+  I2cReadReg(SM5502_ADDR, SM5502_CHGPUMP_SET, &Pump);
+  I2cReadReg(SM5502_ADDR, SM5502_TIMING_SET1, &Timing);
+
+  Status = I2cWriteReg(SM5502_ADDR, SM5502_INT_MASK1, SM5502_INIT_INT_MASK1);
+  if (!EFI_ERROR(Status)) {
+    Status = I2cWriteReg(SM5502_ADDR, SM5502_INT_MASK2, SM5502_INIT_INT_MASK2);
+  }
+  if (!EFI_ERROR(Status)) {
+    Status = I2cWriteReg(SM5502_ADDR, SM5502_TIMING_SET1, SM5502_INIT_TIMING_SET1);
+  }
+  if (!EFI_ERROR(Status)) {
+    Status = I2cWriteReg(SM5502_ADDR, SM5502_CHGPUMP_SET, SM5502_INIT_CHGPUMP_SET);
+  }
+  DEBUG((EFI_D_ERROR, "UsbOtg: MUIC init as stock: pump %02x timing %02x -> %02x %02x: %r\n",
+         Pump, Timing, SM5502_INIT_CHGPUMP_SET, SM5502_INIT_TIMING_SET1, Status));
+}
+
+/* The PM8226 charger blocks are the expected ones (qpnp-charger subtypes) */
+STATIC BOOLEAN
+PmicChargerKnown (
+  VOID
+  )
+{
+  UINT8 Chgr;
+  UINT8 BatIf;
+  UINT8 UsbPth;
+
+  if (!mPmicChecked) {
+    mPmicChecked = TRUE;
+    Chgr   = PmRead(PM_CHGR_BASE + PM_PERPH_SUBTYPE);
+    BatIf  = PmRead(PM_BAT_IF_BASE + PM_PERPH_SUBTYPE);
+    UsbPth = PmRead(PM_USB_CHGPTH_BASE + PM_PERPH_SUBTYPE);
+    mPmicOk = ((Chgr == 0x01) || (Chgr == 0x31) || (Chgr == 0x41)) &&
+              ((BatIf == 0x03) || (BatIf == 0x33)) &&
+              ((UsbPth == 0x04) || (UsbPth == 0x34));
+    if (!mPmicOk) {
+      DEBUG((EFI_D_ERROR, "UsbOtg: PM8226 charger subtypes %02x %02x %02x unexpected, left alone\n",
+             Chgr, BatIf, UsbPth));
+    }
+  }
+  return mPmicOk;
+}
+
 /*
- * smb358_charger_otg_control(): OTG output limit to 250 mA, OTG enable,
- * COMMAND_B = 0, then OTG limit 500 mA.  Volatile write permission
- * (COMMAND_A bit 7) and "OTG controlled by I2C" (OTHER_CONTROL_A bits 7:6
- * = 00) are what Samsung's smb358_charger_init() sets up before.
+ * Stock DT: qcom,charging-disabled.  qpnp-charger then keeps CHG_EN off and
+ * ON_BAT_FORCE on (with a battery present), so the PM8226 charger never
+ * draws from VBUS.  The same while our boost drives VBUS; restored after.
+ */
+STATIC VOID
+PmicChargerHold (
+  IN BOOLEAN  Hold
+  )
+{
+  UINT8 Val;
+
+  if (!PmicChargerKnown()) {
+    return;
+  }
+
+  if (Hold && !mPmicHeld) {
+    mPmicChgCtrl = PmRead(PM_CHGR_BASE + PM_CHGR_CHG_CTRL);
+    Val = (UINT8)(mPmicChgCtrl & ~PM_CHGR_CHG_EN);
+    if ((PmRead(PM_BAT_IF_BASE + PM_INT_RT_STS) & PM_BATT_PRES) != 0) {
+      Val |= PM_CHGR_ON_BAT_FORCE;
+    }
+    PmWrite(PM_CHGR_BASE + PM_CHGR_CHG_CTRL, Val);
+    mPmicHeld = TRUE;
+    DEBUG((EFI_D_ERROR, "UsbOtg: PM8226 charger off as stock: chg_ctrl %02x -> %02x\n",
+           mPmicChgCtrl, PmRead(PM_CHGR_BASE + PM_CHGR_CHG_CTRL)));
+  } else if (!Hold && mPmicHeld) {
+    PmWrite(PM_CHGR_BASE + PM_CHGR_CHG_CTRL, mPmicChgCtrl);
+    mPmicHeld = FALSE;
+  }
+}
+
+/* Write back the SMB358 registers changed for OTG, with OTG off. */
+STATIC VOID
+SmbRestore (
+  VOID
+  )
+{
+  UINTN Index;
+  UINT8 Val;
+
+  if (!mSmbSaved) {
+    return;
+  }
+  for (Index = 0; Index < ARRAY_SIZE(mSmbSaveRegs); Index++) {
+    Val = mSmbSave[Index];
+    if (mSmbSaveRegs[Index] == SMB358_COMMAND_A) {
+      Val &= (UINT8)~SMB358_CMDA_OTG_EN;
+    }
+    I2cWriteReg(SMB358_ADDR, mSmbSaveRegs[Index], Val);
+  }
+  mSmbSaved = FALSE;
+}
+
+/*
+ * Stock order with an OTG cable: smb358_charger_function_control() allows
+ * volatile writes and sets THERM_CONTROL_A = F0, OTHER_CONTROL_A = 11 (OTG
+ * controlled by I2C) and OTG_TLIM = 3F; smb358_charger_otg_control() then
+ * sets the OTG limit to 250 mA, OTG enable, COMMAND_B = 0, limit 500 mA.
+ * The charge settings of function_control() (charge current, float voltage
+ * and so on) are not touched.
  */
 STATIC EFI_STATUS
 SetOtgBoost (
   IN BOOLEAN  On
   )
 {
-  EFI_STATUS Status;
+  EFI_STATUS Status = EFI_SUCCESS;
+  UINTN      Index;
   UINT8      CmdA = 0;
-  UINT8      StA  = 0;
 
   if (On == mBoostOn) {
     return EFI_SUCCESS;
   }
 
   if (On) {
+    if (!mSmbSaved) {
+      for (Index = 0; (Index < ARRAY_SIZE(mSmbSaveRegs)) && !EFI_ERROR(Status); Index++) {
+        Status = I2cReadReg(SMB358_ADDR, mSmbSaveRegs[Index], &mSmbSave[Index]);
+      }
+      if (EFI_ERROR(Status)) {
+        DEBUG((EFI_D_ERROR, "UsbOtg: SMB358 not answering (%r), no 5V\n", Status));
+        return Status;
+      }
+      mSmbSaved = TRUE;
+    }
+
     Status = I2cUpdateReg(SMB358_ADDR, SMB358_COMMAND_A, 0, SMB358_CMDA_VOLATILE_WR);
     if (!EFI_ERROR(Status)) {
-      Status = I2cUpdateReg(SMB358_ADDR, SMB358_OTHER_CONTROL_A, SMB358_OTG_ID_PIN_MASK, 0);
+      Status = I2cWriteReg(SMB358_ADDR, SMB358_THERM_CONTROL_A, SMB358_OTG_THERM_A);
     }
     if (!EFI_ERROR(Status)) {
-      Status = I2cUpdateReg(SMB358_ADDR, SMB358_OTG_TLIM_THERM, 0x0C, 0);
+      Status = I2cWriteReg(SMB358_ADDR, SMB358_OTHER_CONTROL_A, SMB358_OTG_OTHER_A);
+    }
+    if (!EFI_ERROR(Status)) {
+      Status = I2cWriteReg(SMB358_ADDR, SMB358_OTG_TLIM_THERM, SMB358_OTG_TLIM_START);
+    }
+    if (!EFI_ERROR(Status)) {
+      Status = I2cUpdateReg(SMB358_ADDR, SMB358_OTG_TLIM_THERM, SMB358_OTG_TLIM_LIMIT, 0);
     }
     if (!EFI_ERROR(Status)) {
       Status = I2cUpdateReg(SMB358_ADDR, SMB358_COMMAND_A, 0, SMB358_CMDA_OTG_EN);
@@ -426,17 +655,22 @@ SetOtgBoost (
       Status = I2cWriteReg(SMB358_ADDR, SMB358_COMMAND_B, 0x00);
     }
     if (!EFI_ERROR(Status)) {
-      Status = I2cUpdateReg(SMB358_ADDR, SMB358_OTG_TLIM_THERM, 0, 0x84);
+      Status = I2cUpdateReg(SMB358_ADDR, SMB358_OTG_TLIM_THERM, 0, SMB358_OTG_TLIM_500MA);
+    }
+    if (EFI_ERROR(Status)) {
+      /* never leave a half-done setup behind */
+      I2cUpdateReg(SMB358_ADDR, SMB358_COMMAND_A, SMB358_CMDA_OTG_EN, 0);
+      SmbRestore();
     }
   } else {
     Status = I2cUpdateReg(SMB358_ADDR, SMB358_COMMAND_A, SMB358_CMDA_OTG_EN, 0);
+    SmbRestore();
   }
 
   MicroSecondDelay(20000);
   I2cReadReg(SMB358_ADDR, SMB358_COMMAND_A, &CmdA);
-  I2cReadReg(SMB358_ADDR, SMB358_STATUS_A, &StA);
-  DEBUG((EFI_D_ERROR, "UsbOtg: SMB358 OTG boost %a: %r (command_a %02x status_a %02x)\n",
-         On ? "on" : "off", Status, CmdA, StA));
+  DEBUG((EFI_D_ERROR, "UsbOtg: SMB358 OTG boost %a: %r (command_a %02x)\n",
+         On ? "on" : "off", Status, CmdA));
 
   if (!EFI_ERROR(Status)) {
     mBoostOn = On;
@@ -445,9 +679,144 @@ SetOtgBoost (
 }
 
 /*
+ * After a switch-on: where does the 5V stop?  SMB358 settings, interrupt
+ * and status registers; MUIC switches and its VBUS detector (connector
+ * side); PM8226 USB_IN valid and charger control.
+ */
+STATIC VOID
+ReportOtgPower (
+  VOID
+  )
+{
+  STATIC CONST UINT8 SmbRegs[] = {
+    0x30, 0x31, 0x07, 0x09, 0x0A,              /* settings */
+    0x35, 0x36, 0x37, 0x38, 0x39, 0x3A,        /* interrupt status A-F */
+    0x3B, 0x3C, 0x3D, 0x3E, 0x3F               /* status A-E */
+  };
+  STATIC CONST UINT8 MuicRegs[] = {
+    SM5502_MANUAL_SW1, SM5502_CONTROL, SM5502_VBUSINVALID, SM5502_CHGPUMP_SET
+  };
+  UINT8 Smb[ARRAY_SIZE(SmbRegs)];
+  UINT8 Muic[ARRAY_SIZE(MuicRegs)];
+  UINT8 PmUsb = 0xEE;
+  UINT8 PmChg = 0xEE;
+  UINTN Index;
+
+  for (Index = 0; Index < ARRAY_SIZE(SmbRegs); Index++) {
+    if (EFI_ERROR(I2cReadReg(SMB358_ADDR, SmbRegs[Index], &Smb[Index]))) {
+      Smb[Index] = 0xEE;
+    }
+  }
+  for (Index = 0; Index < ARRAY_SIZE(MuicRegs); Index++) {
+    if (EFI_ERROR(I2cReadReg(SM5502_ADDR, MuicRegs[Index], &Muic[Index]))) {
+      Muic[Index] = 0xEE;
+    }
+  }
+  if (PmicChargerKnown()) {
+    PmUsb = PmRead(PM_USB_CHGPTH_BASE + PM_USB_CHGPTH_STATUS);
+    PmChg = PmRead(PM_CHGR_BASE + PM_CHGR_CHG_CTRL);
+  }
+
+  mPortVbus = (Muic[2] != 0xEE) && ((Muic[2] & SM5502_VBUSIN_VALID) != 0);
+
+  DEBUG((EFI_D_ERROR, "OTG SMB 30:%02x 31:%02x 07:%02x 09:%02x 0A:%02x\n",
+         Smb[0], Smb[1], Smb[2], Smb[3], Smb[4]));
+  DEBUG((EFI_D_ERROR, "OTG SMB irq %02x %02x %02x %02x %02x %02x st %02x %02x %02x %02x %02x\n",
+         Smb[5], Smb[6], Smb[7], Smb[8], Smb[9], Smb[10],
+         Smb[11], Smb[12], Smb[13], Smb[14], Smb[15]));
+  DEBUG((EFI_D_ERROR, "OTG MUIC sw %02x ctl %02x vbus %02x pump %02x, PMIC usb %02x chg %02x\n",
+         Muic[0], Muic[1], Muic[2], Muic[3], PmUsb, PmChg));
+}
+
+/* Pinned "USB OTG" status row; drawn only when the text changes. */
+STATIC VOID
+SetUsbRow (
+  IN BOOLEAN      Warn,
+  IN CONST CHAR8  *Text
+  )
+{
+  if (AsciiStrCmp(Text, mUsbRow) == 0) {
+    return;
+  }
+  AsciiStrCpyS(mUsbRow, sizeof(mUsbRow), Text);
+  if (Warn) {
+    DEBUG((EFI_D_ERROR, FBCON_STATUS_WARN (FBCON_ROW_USB) "%a\n", Text));
+  } else {
+    DEBUG((EFI_D_ERROR, FBCON_STATUS_ONLY (FBCON_ROW_USB) "%a\n", Text));
+  }
+}
+
+/* Status row from the current state; ExternalVbus only with the boost off. */
+STATIC VOID
+UpdateUsbRow (
+  IN BOOLEAN  Adapter,
+  IN BOOLEAN  ExternalVbus
+  )
+{
+  CHAR8       Text[FBCON_COLUMNS_MAX];
+  CONST CHAR8 *Device = "-";
+
+  if (mControllerFailed) {
+    return;     /* that row stays */
+  }
+  if (mControllerReady) {
+    Device = ((MmioRead32(mOp + OP_PORTSC) & BIT0) != 0) ? "yes" : "no";
+  }
+
+  if (!Adapter) {
+    SetUsbRow(FALSE, ExternalVbus ? "USB OTG: PC/charger cable in, no OTG adapter" :
+                                    "USB OTG: no adapter (plug it in any time)");
+  } else if (!mBoostOn) {
+    if (ExternalVbus) {
+      AsciiSPrint(Text, sizeof(Text), "USB OTG: adapter with own 5V; device: %a", Device);
+      SetUsbRow(FALSE, Text);
+    } else {
+      AsciiSPrint(Text, sizeof(Text), "USB OTG: adapter in, 5V boost failed (%r)", mBoostStatus);
+      SetUsbRow(TRUE, Text);
+    }
+  } else if (mPortVbus) {
+    AsciiSPrint(Text, sizeof(Text), "USB OTG: 5V on at the port; device: %a", Device);
+    SetUsbRow(FALSE, Text);
+  } else {
+    SetUsbRow(TRUE, "USB OTG: boost on, MUIC sees no 5V (see log)");
+  }
+}
+
+/* Adapter plugged in, no outside 5V: route, PM8226 charger off, boost. */
+STATIC VOID
+OtgPowerOn (
+  VOID
+  )
+{
+  RouteMuic(TRUE);
+  PmicChargerHold(TRUE);
+  mBoostStatus = SetOtgBoost(TRUE);
+  if (EFI_ERROR(mBoostStatus)) {
+    PmicChargerHold(FALSE);
+  }
+  /* attached devices power up */
+  MicroSecondDelay(100000);
+  ReportOtgPower();
+}
+
+STATIC VOID
+OtgPowerOff (
+  VOID
+  )
+{
+  SetOtgBoost(FALSE);
+  if (!mBoostOn) {
+    PmicChargerHold(FALSE);
+  }
+  RouteMuic(FALSE);
+  mPortVbus = FALSE;
+}
+
+/*
  * Every 500 ms: an ID ADC of 0 seen twice in a row means an OTG adapter.
  * While the boost is on, VBUS reads our own 5V, so only the ADC decides
- * when to switch it off again.
+ * when to switch it off again; the VBUS reading then tells whether the 5V
+ * is still at the port.
  */
 STATIC VOID
 EFIAPI
@@ -462,6 +831,9 @@ OtgMonitorNotify (
   if (!mBusOk || EFI_ERROR(ReadMuicAdc(&Adc))) {
     return;
   }
+  if (EFI_ERROR(ReadExternalVbus(&Vbus))) {
+    Vbus = FALSE;
+  }
 
   /* Act only on a value seen twice in a row (plug bounce) */
   if (Adc != mLastAdc) {
@@ -469,27 +841,37 @@ OtgMonitorNotify (
     mAdcHandled = FALSE;
     return;
   }
-  if (mAdcHandled) {
-    return;
-  }
-  mAdcHandled = TRUE;
 
-  if ((Adc == SM5502_ADC_OTG) && !mBoostOn) {
-    if (EFI_ERROR(ReadExternalVbus(&Vbus)) || Vbus) {
-      /* Powered OTG hub / Y-cable drives VBUS itself: only route D+/D- */
-      DEBUG((EFI_D_ERROR, "UsbOtg: OTG adapter with external VBUS, boost stays off\n"));
-      RouteMuic(TRUE);
-      return;
+  if (!mAdcHandled) {
+    mAdcHandled = TRUE;
+    if ((Adc == SM5502_ADC_OTG) && !mBoostOn) {
+      if (Vbus) {
+        /* Powered OTG hub / Y-cable drives VBUS itself: only route D+/D- */
+        DEBUG((EFI_D_ERROR, "UsbOtg: OTG adapter with external VBUS, boost stays off\n"));
+        RouteMuic(TRUE);
+      } else {
+        DEBUG((EFI_D_ERROR, "UsbOtg: OTG adapter attached (MUIC ADC %02x)\n", Adc));
+        OtgPowerOn();
+      }
+    } else if (Adc != SM5502_ADC_OTG) {
+      if (mBoostOn) {
+        DEBUG((EFI_D_ERROR, "UsbOtg: OTG adapter removed (MUIC ADC %02x)\n", Adc));
+        OtgPowerOff();
+      } else if (mMuicOtg) {
+        DEBUG((EFI_D_ERROR, "UsbOtg: OTG adapter removed (MUIC ADC %02x)\n", Adc));
+        RouteMuic(FALSE);
+      }
     }
-
-    DEBUG((EFI_D_ERROR, "UsbOtg: OTG adapter attached (MUIC ADC %02x)\n", Adc));
-    SetOtgBoost(TRUE);
-    RouteMuic(TRUE);
-  } else if ((Adc != SM5502_ADC_OTG) && mBoostOn) {
-    DEBUG((EFI_D_ERROR, "UsbOtg: OTG adapter removed (MUIC ADC %02x)\n", Adc));
-    SetOtgBoost(FALSE);
-    RouteMuic(FALSE);
+  } else if (mBoostOn) {
+    if (mPortVbus && !Vbus) {
+      DEBUG((EFI_D_ERROR, "UsbOtg: the 5V at the port went away\n"));
+      ReportOtgPower();
+    } else {
+      mPortVbus = Vbus;
+    }
   }
+
+  UpdateUsbRow((Adc == SM5502_ADC_OTG), mBoostOn ? FALSE : Vbus);
 }
 
 STATIC VOID
@@ -512,10 +894,12 @@ StartOtgPower (
          PMIC_I2C_SDA, PMIC_I2C_SCL, Id, Status));
   if (EFI_ERROR(Status)) {
     DEBUG((EFI_D_ERROR, "UsbOtg: MUIC not answering, no OTG power control\n"));
+    SetUsbRow(TRUE, "USB OTG: MUIC not answering - no 5V control");
     return;
   }
   mBusOk = TRUE;
   DumpMuic("boot");
+  MuicInit();
 
   AdcStatus  = ReadMuicAdc(&Adc);
   VbusStatus = ReadExternalVbus(&Vbus);
@@ -526,14 +910,14 @@ StartOtgPower (
   if (!EFI_ERROR(AdcStatus) && !EFI_ERROR(VbusStatus) && (Adc == SM5502_ADC_OTG)) {
     if (Vbus) {
       DEBUG((EFI_D_ERROR, "UsbOtg: external VBUS present, boost stays off\n"));
-    } else if (!EFI_ERROR(SetOtgBoost(TRUE))) {
-      /* Give attached devices time to power on */
-      MicroSecondDelay(100000);
+      RouteMuic(TRUE);
+    } else {
+      OtgPowerOn();
     }
-    RouteMuic(TRUE);
   } else {
     DEBUG((EFI_D_ERROR, "UsbOtg: no OTG adapter yet; plug it in any time\n"));
   }
+  UpdateUsbRow((Adc == SM5502_ADC_OTG), mBoostOn ? FALSE : Vbus);
 
   mLastAdc    = Adc;
   mAdcHandled = TRUE;
@@ -754,6 +1138,8 @@ UsbOtgDxeInitialize (
   }
   if (Ret != 0) {
     DEBUG((EFI_D_ERROR, "UsbOtg: failed to enable clocks (%d)\n", Ret));
+    SetUsbRow(TRUE, "USB OTG: USB controller clocks failed");
+    mControllerFailed = TRUE;
     return EFI_DEVICE_ERROR;
   }
 
@@ -771,8 +1157,11 @@ UsbOtgDxeInitialize (
 
   Status = ResetAndConfigure();
   if (EFI_ERROR(Status)) {
+    SetUsbRow(TRUE, "USB OTG: USB controller setup failed (see log)");
+    mControllerFailed = TRUE;
     return Status;
   }
+  mControllerReady = TRUE;
 
   Status = RegisterNonDiscoverableMmioDevice(
              NonDiscoverableDeviceTypeEhci,
@@ -785,6 +1174,10 @@ UsbOtgDxeInitialize (
              );
   DEBUG((EFI_ERROR(Status) ? EFI_D_ERROR : EFI_D_INFO,
          "UsbOtg: EHCI registered at 0x%08x: %r\n", (UINT32)USB_EHCI_BASE, Status));
+  if (EFI_ERROR(Status)) {
+    SetUsbRow(TRUE, "USB OTG: EHCI registration failed (see log)");
+    mControllerFailed = TRUE;
+  }
 
   if (!EFI_ERROR(Status)) {
     if (!EFI_ERROR(gBS->CreateEvent(EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK,

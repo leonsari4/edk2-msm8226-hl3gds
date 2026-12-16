@@ -23,8 +23,10 @@
   MSM8909Pkg/MSM8909Pkg.dec
 
 [LibraryClasses]
+  BaseLib
   BaseMemoryLib
   DebugLib
+  PrintLib
   MemoryAllocationLib
   TimerLib
   UefiBootServicesTableLib

@@ -314,6 +314,7 @@
   MSM8909Pkg/Drivers/SpmiDxe/SpmiDxe.inf
   MSM8909Pkg/Drivers/Pm8x41Dxe/Pm8x41Dxe.inf
   MSM8909Pkg/Drivers/FtsTouchDxe/FtsTouchDxe.inf
+  MSM8909Pkg/Drivers/TouchKeyboardDxe/TouchKeyboardDxe.inf
   MSM8909Pkg/Drivers/CypressTouchkeyDxe/CypressTouchkeyDxe.inf
   MSM8909Pkg/Drivers/MpParkDxe/MpParkDxe.inf
   MSM8909Pkg/Drivers/GenericKeypadDeviceDxe/GenericKeypadDeviceDxe.inf
@@ -347,14 +348,8 @@
   MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
 
   #
-  # USB Peripheral Support
+  # (No USB device mode / fastboot: see MSM8909Pkg.fdf)
   #
-  EmbeddedPkg/Drivers/AndroidFastbootTransportUsbDxe/FastbootTransportUsbDxe.inf
-
-  #
-  # Fastboot
-  #
-  EmbeddedPkg/Application/AndroidFastboot/AndroidFastbootApp.inf
 
 
   #

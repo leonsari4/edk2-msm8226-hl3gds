@@ -141,6 +141,7 @@ READ_LOCK_STATUS   = TRUE
   INF MSM8909Pkg/Drivers/SpmiDxe/SpmiDxe.inf
   INF MSM8909Pkg/Drivers/Pm8x41Dxe/Pm8x41Dxe.inf
   INF MSM8909Pkg/Drivers/FtsTouchDxe/FtsTouchDxe.inf
+  INF MSM8909Pkg/Drivers/TouchKeyboardDxe/TouchKeyboardDxe.inf
   INF MSM8909Pkg/Drivers/CypressTouchkeyDxe/CypressTouchkeyDxe.inf
   INF MSM8909Pkg/Drivers/MpParkDxe/MpParkDxe.inf
   INF MSM8909Pkg/Drivers/GenericKeypadDeviceDxe/GenericKeypadDeviceDxe.inf
@@ -164,14 +165,10 @@ READ_LOCK_STATUS   = TRUE
   INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
 
   #
-  # USB Peripheral Support
+  # No USB device mode (fastboot) here: the controller runs as a USB host,
+  # and FastbootTransportUsbDxe failed to start without a USB device
+  # protocol ("Image ... start failed: Not Found").  lk2nd has fastboot.
   #
-  INF EmbeddedPkg/Drivers/AndroidFastbootTransportUsbDxe/FastbootTransportUsbDxe.inf
-
-  #
-  # Fastboot
-  #
-  INF EmbeddedPkg/Application/AndroidFastboot/AndroidFastbootApp.inf
 
   #
   # FAT filesystem + GPT/MBR partitioning

@@ -16,6 +16,7 @@
   MSM8909Pkg/MSM8909Pkg.dec
 
 [LibraryClasses]
+  BaseLib
   DebugLib
   KeypadDeviceHelperLib
   Pm8x41Lib
@@ -24,5 +25,6 @@
   UefiBootServicesTableLib
 
 [Protocols]
+  gTouchKeyboardProtocolGuid
   gTouchStateProtocolGuid
   gTouchKeyStateProtocolGuid

@@ -999,7 +999,7 @@ EhcInitHC (
              100 * EHC_1_MILLISECOND
              );
   DEBUG ((
-    DEBUG_ERROR,
+    EFI_ERROR (Status) ? DEBUG_ERROR : DEBUG_INFO,
     "EhcInitHC: start cmd=%08x sts=%08x halt_wait=%r\n",
     EhcReadOpReg (Ehc, EHC_USBCMD_OFFSET),
     EhcReadOpReg (Ehc, EHC_USBSTS_OFFSET),
@@ -1041,8 +1041,11 @@ EhcInitHC (
     Frame0 = EhcReadOpReg (Ehc, EHC_FRINDEX_OFFSET);
     gBS->Stall (10 * EHC_1_MILLISECOND);
     Frame1 = EhcReadOpReg (Ehc, EHC_FRINDEX_OFFSET);
+    //
+    // Only worth a line on the screen when the PHY clock looks wrong.
+    //
     DEBUG ((
-      DEBUG_ERROR,
+      ((((Frame1 - Frame0) & 0x3FFF) < 70) || (((Frame1 - Frame0) & 0x3FFF) > 90)) ? DEBUG_ERROR : DEBUG_INFO,
       "EhcInitHC: FRINDEX +%u in 10 ms (80 expected), cmd=%08x sts=%08x\n",
       (Frame1 - Frame0) & 0x3FFF,
       EhcReadOpReg (Ehc, EHC_USBCMD_OFFSET),

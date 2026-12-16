@@ -7,7 +7,9 @@
 #include <Library/KeypadDeviceHelperLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/DebugLib.h>
+#include <Library/FrameBufferSerialPortLib.h>
 #include <Protocol/KeypadDevice.h>
+#include <Protocol/TouchKeyboard.h>
 #include <Protocol/TouchState.h>
 #include <Protocol/TouchKeyState.h>
 
@@ -18,9 +20,17 @@
 //   Volume up    TLMM GPIO 106, active low (gpio_keys/vol_up)     -> Up
 //   Volume down  TLMM GPIO 107, active low (gpio_keys/vol_down)   -> Down
 //   Menu, Back   capacitive keys (CypressTouchkeyDxe)            -> Tab, Escape
-// Every press of these keys is printed in the log window ("Key: ...").
-// Touchscreen zones (FtsTouchDxe, 720 x 1280 panel pixels):
+// Every press of these keys is printed in the log window ("Key: ..."), and
+// the pinned "Keys seen" status row lists the buttons seen so far.
+//
+// Touchscreen: TouchKeyboardDxe owns it and queues keys (on-screen keyboard;
+// a tap sends Enter while the keyboard is closed during boot).  Only if that
+// driver is not there, taps are read here as zones (720 x 1280 panel pixels):
 //   top 40 %  -> Up,  middle 20 % -> Enter,  bottom 40 % -> Down
+//
+// All keys carry EFI_SHIFT_STATE_VALID: the boot manager registers its hot
+// keys (Setup) with that shift state, and KeypadDxe only calls a key notify
+// if the shift state of the key is the registered one.
 //
 
 #define PANEL_HEIGHT  1280
@@ -59,6 +69,10 @@ typedef struct {
   // shown in the log window on every press (NULL: not logged)
   CONST CHAR8      *Name;
   BOOLEAN          WasPressed;
+
+  // name in the "Keys seen" status row (NULL: not listed)
+  CONST CHAR8      *ShortName;
+  BOOLEAN          Seen;
 } KEY_CONTEXT_PRIVATE;
 
 STATIC KEY_CONTEXT_PRIVATE KeyContextPower;
@@ -88,6 +102,22 @@ STATIC KEY_CONTEXT_PRIVATE* KeyList[] = {
   &KeyContextVolumeDown
 };
 
+//
+// Order of the buttons in the "Keys seen" status row.
+//
+STATIC KEY_CONTEXT_PRIVATE* SeenList[] = {
+  &KeyContextPower,
+  &KeyContextVolumeUp,
+  &KeyContextVolumeDown,
+  &KeyContextHome,
+  &KeyContextMenu,
+  &KeyContextBack
+};
+
+#define KEYBOARD_KEYS_PER_POLL  16
+
+STATIC TOUCH_KEYBOARD_PROTOCOL  *mTouchKeyboard = NULL;
+STATIC UINTN                    mTouchKeyboardLookups = 0;
 STATIC TOUCH_STATE_PROTOCOL     *mTouchState = NULL;
 STATIC UINTN                    mTouchLookups = 0;
 STATIC TOUCHKEY_STATE_PROTOCOL  *mTouchKeyState = NULL;
@@ -109,6 +139,8 @@ KeypadInitializeKeyContextPrivate (
   Context->TouchKeyMask = 0;
   Context->Name = NULL;
   Context->WasPressed = FALSE;
+  Context->ShortName = NULL;
+  Context->Seen = FALSE;
 }
 
 STATIC
@@ -135,7 +167,8 @@ VOID
 KeypadSetupGpioKey (
   UINT32       KeyCode,
   UINT8        Gpio,
-  CONST CHAR8  *Name
+  CONST CHAR8  *Name,
+  CONST CHAR8  *ShortName
   )
 {
   KEY_CONTEXT_PRIVATE  *Context = KeypadKeyCodeToKeyContext (KeyCode);
@@ -144,6 +177,7 @@ KeypadSetupGpioKey (
   Context->Gpio = Gpio;
   Context->ActiveLow = TRUE;
   Context->Name = Name;
+  Context->ShortName = ShortName;
   Context->IsValid = TRUE;
 }
 
@@ -152,12 +186,14 @@ VOID
 KeypadSetupTouchKey (
   KEY_CONTEXT_PRIVATE  *Context,
   UINT32               Mask,
-  CONST CHAR8          *Name
+  CONST CHAR8          *Name,
+  CONST CHAR8          *ShortName
   )
 {
   Context->DeviceType = KEY_DEVICE_TYPE_TOUCHKEY;
   Context->TouchKeyMask = Mask;
   Context->Name = Name;
+  Context->ShortName = ShortName;
   Context->IsValid = TRUE;
 }
 
@@ -189,25 +225,83 @@ KeypadDeviceImplConstructor (
     KeypadInitializeKeyContextPrivate (KeyList[Index]);
   }
 
-  KeypadSetupGpioKey (115, 106, "Volume Up");
-  KeypadSetupGpioKey (114, 107, "Volume Down");
-  KeypadSetupGpioKey (102, 108, "Home");
+  KeypadSetupGpioKey (115, 106, "Volume Up", "Vol+");
+  KeypadSetupGpioKey (114, 107, "Volume Down", "Vol-");
+  KeypadSetupGpioKey (102, 108, "Home", "Home");
 
   // Power: PM8226 PON, KPDPWR_N real-time status (PonType 0)
   Context = KeypadKeyCodeToKeyContext (116);
   Context->DeviceType = KEY_DEVICE_TYPE_PM8X41_PON;
   Context->PonType = 0x0;
   Context->Name = "Power";
+  Context->ShortName = "Power";
   Context->IsValid = TRUE;
 
-  KeypadSetupTouchKey (&KeyContextMenu, TOUCHKEY_MENU, "Menu (touch key)");
-  KeypadSetupTouchKey (&KeyContextBack, TOUCHKEY_BACK, "Back (touch key)");
+  KeypadSetupTouchKey (&KeyContextMenu, TOUCHKEY_MENU, "Menu (touch key)", "Menu");
+  KeypadSetupTouchKey (&KeyContextBack, TOUCHKEY_BACK, "Back (touch key)", "Back");
 
   KeypadSetupTouchZone (&KeyContextTouchUp,    0,             ZONE_UP_END);
   KeypadSetupTouchZone (&KeyContextTouchEnter, ZONE_UP_END,   ZONE_DOWN_TOP);
   KeypadSetupTouchZone (&KeyContextTouchDown,  ZONE_DOWN_TOP, PANEL_HEIGHT);
 
   return RETURN_SUCCESS;
+}
+
+//
+// Key data of a key: no key pressed yet; the shift state is valid (and
+// empty), as the boot manager's hot key registrations expect.
+//
+STATIC
+VOID
+KeypadResetKey (
+  KEY_CONTEXT_PRIVATE  *Context,
+  UINT16               ScanCode,
+  CHAR16               UnicodeChar
+  )
+{
+  LibKeyInitializeKeyContext (&Context->EfiKeyContext);
+  Context->EfiKeyContext.KeyData.Key.ScanCode = ScanCode;
+  Context->EfiKeyContext.KeyData.Key.UnicodeChar = UnicodeChar;
+  Context->EfiKeyContext.KeyData.KeyState.KeyShiftState = EFI_SHIFT_STATE_VALID;
+}
+
+//
+// Pinned status row: the buttons seen so far, and the ones not seen yet.
+//
+STATIC
+VOID
+KeypadShowSeenKeys (
+  VOID
+  )
+{
+  CHAR8    Seen[64];
+  CHAR8    Missing[64];
+  UINTN    Index;
+  UINTN    SeenCount = 0;
+
+  Seen[0] = '\0';
+  Missing[0] = '\0';
+  for (Index = 0; Index < ARRAY_SIZE (SeenList); Index++) {
+    if (SeenList[Index]->ShortName == NULL) {
+      continue;
+    }
+    if (SeenList[Index]->Seen) {
+      SeenCount++;
+      AsciiStrCatS (Seen, sizeof (Seen), " ");
+      AsciiStrCatS (Seen, sizeof (Seen), SeenList[Index]->ShortName);
+    } else {
+      AsciiStrCatS (Missing, sizeof (Missing), " ");
+      AsciiStrCatS (Missing, sizeof (Missing), SeenList[Index]->ShortName);
+    }
+  }
+
+  if (Missing[0] == '\0') {
+    DEBUG ((EFI_D_ERROR, FBCON_STATUS (FBCON_ROW_KEYS) "Keys seen: all %u (%a)\n",
+            (UINT32)SeenCount, &Seen[1]));
+  } else {
+    DEBUG ((EFI_D_ERROR, FBCON_STATUS_ONLY (FBCON_ROW_KEYS) "Keys seen:%a (not yet:%a)\n",
+            Seen, Missing));
+  }
 }
 
 EFI_STATUS EFIAPI KeypadDeviceImplReset (KEYPAD_DEVICE_PROTOCOL *This)
@@ -225,32 +319,15 @@ EFI_STATUS EFIAPI KeypadDeviceImplReset (KEYPAD_DEVICE_PROTOCOL *This)
     }
   }
 
-  LibKeyInitializeKeyContext (&KeyContextPower.EfiKeyContext);
-  KeyContextPower.EfiKeyContext.KeyData.Key.UnicodeChar = CHAR_CARRIAGE_RETURN;
-
-  LibKeyInitializeKeyContext (&KeyContextHome.EfiKeyContext);
-  KeyContextHome.EfiKeyContext.KeyData.Key.ScanCode = SCAN_ESC;
-
-  LibKeyInitializeKeyContext (&KeyContextVolumeUp.EfiKeyContext);
-  KeyContextVolumeUp.EfiKeyContext.KeyData.Key.ScanCode = SCAN_UP;
-
-  LibKeyInitializeKeyContext (&KeyContextVolumeDown.EfiKeyContext);
-  KeyContextVolumeDown.EfiKeyContext.KeyData.Key.ScanCode = SCAN_DOWN;
-
-  LibKeyInitializeKeyContext (&KeyContextTouchUp.EfiKeyContext);
-  KeyContextTouchUp.EfiKeyContext.KeyData.Key.ScanCode = SCAN_UP;
-
-  LibKeyInitializeKeyContext (&KeyContextTouchEnter.EfiKeyContext);
-  KeyContextTouchEnter.EfiKeyContext.KeyData.Key.UnicodeChar = CHAR_CARRIAGE_RETURN;
-
-  LibKeyInitializeKeyContext (&KeyContextTouchDown.EfiKeyContext);
-  KeyContextTouchDown.EfiKeyContext.KeyData.Key.ScanCode = SCAN_DOWN;
-
-  LibKeyInitializeKeyContext (&KeyContextMenu.EfiKeyContext);
-  KeyContextMenu.EfiKeyContext.KeyData.Key.UnicodeChar = CHAR_TAB;
-
-  LibKeyInitializeKeyContext (&KeyContextBack.EfiKeyContext);
-  KeyContextBack.EfiKeyContext.KeyData.Key.ScanCode = SCAN_ESC;
+  KeypadResetKey (&KeyContextPower,      SCAN_NULL, CHAR_CARRIAGE_RETURN);
+  KeypadResetKey (&KeyContextHome,       SCAN_ESC,  CHAR_NULL);
+  KeypadResetKey (&KeyContextVolumeUp,   SCAN_UP,   CHAR_NULL);
+  KeypadResetKey (&KeyContextVolumeDown, SCAN_DOWN, CHAR_NULL);
+  KeypadResetKey (&KeyContextTouchUp,    SCAN_UP,   CHAR_NULL);
+  KeypadResetKey (&KeyContextTouchEnter, SCAN_NULL, CHAR_CARRIAGE_RETURN);
+  KeypadResetKey (&KeyContextTouchDown,  SCAN_DOWN, CHAR_NULL);
+  KeypadResetKey (&KeyContextMenu,       SCAN_NULL, CHAR_TAB);
+  KeypadResetKey (&KeyContextBack,       SCAN_ESC,  CHAR_NULL);
 
   return EFI_SUCCESS;
 }
@@ -265,16 +342,39 @@ EFI_STATUS KeypadDeviceImplGetKeys (KEYPAD_DEVICE_PROTOCOL *This, KEYPAD_RETURN_
   UINT32   TouchX = 0;
   UINT32   TouchY = 0;
   UINT32   TouchKeys = 0;
+  EFI_KEY_DATA  KeyboardKey;
 
-  // The touch driver may load after the keypad; look for it a while.
-  if (mTouchState == NULL && mTouchLookups < 2000) {
-    mTouchLookups++;
-    if (EFI_ERROR (gBS->LocateProtocol (&gTouchStateProtocolGuid, NULL, (VOID **)&mTouchState))) {
-      mTouchState = NULL;
+  //
+  // The on-screen keyboard driver may load after the keypad; look for it a
+  // while.  When it is there it is the only reader of the touchscreen, and
+  // its keys go into the key buffer like the buttons.
+  //
+  if (mTouchKeyboard == NULL && mTouchKeyboardLookups < 2000) {
+    mTouchKeyboardLookups++;
+    if (EFI_ERROR (gBS->LocateProtocol (&gTouchKeyboardProtocolGuid, NULL, (VOID **)&mTouchKeyboard))) {
+      mTouchKeyboard = NULL;
+    } else {
+      mTouchState = NULL;     // no more touch zones
     }
   }
-  if (mTouchState != NULL) {
-    Touched = mTouchState->GetCurrent (mTouchState, &TouchX, &TouchY);
+  if (mTouchKeyboard != NULL) {
+    for (Index = 0; Index < KEYBOARD_KEYS_PER_POLL; Index++) {
+      if (EFI_ERROR (mTouchKeyboard->ReadKey (mTouchKeyboard, &KeyboardKey))) {
+        break;
+      }
+      KeypadReturnApi->PushEfikeyBufTail (KeypadReturnApi, &KeyboardKey);
+    }
+  } else {
+    // No keyboard (yet): touch zones, from the touch driver directly.
+    if (mTouchState == NULL && mTouchLookups < 2000) {
+      mTouchLookups++;
+      if (EFI_ERROR (gBS->LocateProtocol (&gTouchStateProtocolGuid, NULL, (VOID **)&mTouchState))) {
+        mTouchState = NULL;
+      }
+    }
+    if (mTouchState != NULL) {
+      Touched = mTouchState->GetCurrent (mTouchState, &TouchX, &TouchY);
+    }
   }
 
   // Same for the capacitive keys.
@@ -314,8 +414,7 @@ EFI_STATUS KeypadDeviceImplGetKeys (KEYPAD_DEVICE_PROTOCOL *This, KEYPAD_RETURN_
       RC = 0;
     }
     else if (Context->DeviceType == KEY_DEVICE_TYPE_TOUCH_ZONE) {
-      if (mTouchState == NULL)
-        continue;
+      // released (and so idle) while there is no touch to read
       GpioStatus = (Touched && TouchY >= Context->ZoneTop && TouchY < Context->ZoneBottom) ? 1 : 0;
       RC = 0;
     }
@@ -334,6 +433,10 @@ EFI_STATUS KeypadDeviceImplGetKeys (KEYPAD_DEVICE_PROTOCOL *This, KEYPAD_RETURN_
     IsPressed = (GpioStatus ? 1 : 0) ^ Context->ActiveLow;
     if (IsPressed && !Context->WasPressed && Context->Name != NULL) {
       DEBUG ((EFI_D_ERROR, "Key: %a\n", Context->Name));
+      if (Context->ShortName != NULL && !Context->Seen) {
+        Context->Seen = TRUE;
+        KeypadShowSeenKeys ();
+      }
     }
     Context->WasPressed = IsPressed;
     LibKeyUpdateKeyStatus (&Context->EfiKeyContext, KeypadReturnApi, IsPressed, Delta);

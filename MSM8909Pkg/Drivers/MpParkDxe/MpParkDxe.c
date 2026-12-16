@@ -26,6 +26,7 @@
 #include <Library/BaseMemoryLib.h>
 #include <Library/CacheMaintenanceLib.h>
 #include <Library/DebugLib.h>
+#include <Library/FrameBufferSerialPortLib.h>
 #include <Library/IoLib.h>
 #include <Library/PrintLib.h>
 #include <Library/TimerLib.h>
@@ -247,6 +248,7 @@ MpParkDxeInitialize (
 
   if (VolumeDownHeld ()) {
     DEBUG ((EFI_D_ERROR, "MpPark: Volume Down held - CPU1-3 stay off\n"));
+    DEBUG ((EFI_D_ERROR, FBCON_STATUS_ONLY (FBCON_ROW_CPU) "CPU: only CPU0 (Volume Down held at start)\n"));
     return EFI_SUCCESS;
   }
 
@@ -254,11 +256,12 @@ MpParkDxeInitialize (
   Count   = CoreReg & 0xF;
   if ((Count < 2) || (Count > MAX_CPUS)) {
     DEBUG ((EFI_D_ERROR, "MpPark: core count register %08x - only CPU0 is used\n", CoreReg));
+    DEBUG ((EFI_D_ERROR, FBCON_STATUS_ONLY (FBCON_ROW_CPU) "CPU: only CPU0 (core count register %08x)\n", CoreReg));
     return EFI_SUCCESS;
   }
 
   if ((SpinSize == 0) || (SpinSize > SPIN_CODE_MAX) || ((SpinSize & 3) != 0)) {
-    DEBUG ((EFI_D_ERROR, "MpPark: bad park code size %u\n", (UINT32)SpinSize));
+    DEBUG ((EFI_D_ERROR, FBCON_STATUS_WARN (FBCON_ROW_CPU) "CPU: only CPU0 (bad park code size %u)\n", (UINT32)SpinSize));
     return EFI_SUCCESS;
   }
 
@@ -285,7 +288,7 @@ MpParkDxeInitialize (
 
   Ret = ScmSetBootAddress ((UINT32)PARK_BASE, Flags);
   if (Ret != 0) {
-    DEBUG ((EFI_D_ERROR, "MpPark: TrustZone boot address call failed (%d) - only CPU0 is used\n", Ret));
+    DEBUG ((EFI_D_ERROR, FBCON_STATUS_WARN (FBCON_ROW_CPU) "CPU: only CPU0 (TrustZone boot address call failed: %d)\n", Ret));
     return EFI_SUCCESS;
   }
 
@@ -303,6 +306,11 @@ MpParkDxeInitialize (
     }
   }
   DEBUG ((EFI_D_ERROR, "%a %u of %u cores running\n", Line, (UINT32)Up, (UINT32)Count));
+  if (Up == Count) {
+    DEBUG ((EFI_D_ERROR, FBCON_STATUS_ONLY (FBCON_ROW_CPU) "CPU: all %u cores running\n", (UINT32)Count));
+  } else {
+    DEBUG ((EFI_D_ERROR, FBCON_STATUS_WARN (FBCON_ROW_CPU) "CPU: %u of %u cores running\n", (UINT32)Up, (UINT32)Count));
+  }
 
   return EFI_SUCCESS;
 }

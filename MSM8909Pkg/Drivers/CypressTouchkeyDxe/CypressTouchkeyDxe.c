@@ -28,6 +28,7 @@
 #include <Library/LKEnvLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
+#include <Library/FrameBufferSerialPortLib.h>
 #include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/QcomGpioTlmmLib.h>
@@ -252,6 +253,8 @@ TkReportFailure (
     }
   }
   DEBUG ((EFI_D_ERROR, "%a\n", (Found != 0) ? "" : " nothing answers"));
+  DEBUG ((EFI_D_ERROR, FBCON_STATUS_WARN (FBCON_ROW_TOUCHKEY) "Touch keys: no answer at %02x (%r), %u on the bus\n",
+          TK_I2C_ADDR, Status, (UINT32)Found));
 }
 
 /* Decode key byte 0 into TOUCHKEY_MENU / TOUCHKEY_BACK bits. */
@@ -358,6 +361,8 @@ CypressTouchkeyDxeInitialize (
   if ((GpioType != PM_TYPE_GPIO) || (MppType != PM_TYPE_MPP)) {
     DEBUG ((EFI_D_ERROR, "Touchkey: PM8226 GPIO2/MPP6 type %02x/%02x, expected %02x/%02x; not touched\n",
             GpioType, MppType, PM_TYPE_GPIO, PM_TYPE_MPP));
+    DEBUG ((EFI_D_ERROR, FBCON_STATUS_WARN (FBCON_ROW_TOUCHKEY) "Touch keys: off (PMIC pin types %02x/%02x unexpected)\n",
+            GpioType, MppType));
     return EFI_UNSUPPORTED;
   }
 
@@ -403,5 +408,12 @@ CypressTouchkeyDxeInitialize (
   DEBUG ((EFI_D_ERROR, "Touchkey: Cypress fw %02x module %02x (supply %a): %a\n",
           Data[1], Data[2], Supply,
           EFI_ERROR (Status) ? "driver setup failed" : "Menu = Tab, Back = Esc"));
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, FBCON_STATUS_WARN (FBCON_ROW_TOUCHKEY) "Touch keys: found (fw %02x), setup failed: %r\n",
+            Data[1], Status));
+  } else {
+    DEBUG ((EFI_D_ERROR, FBCON_STATUS_ONLY (FBCON_ROW_TOUCHKEY) "Touch keys: OK (fw %02x); Menu = Tab, Back = Esc\n",
+            Data[1]));
+  }
   return Status;
 }

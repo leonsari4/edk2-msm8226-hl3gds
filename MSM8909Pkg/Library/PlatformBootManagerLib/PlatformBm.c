@@ -441,6 +441,25 @@ PlatformRegisterOptionsAndKeys (
   );
 }
 
+//
+// Keys that open the Boot Manager Menu (UiApp, "Setup") during the boot
+// countdown: every button of the phone, and a tap on the screen.
+//   Enter   Power; a screen tap (TouchKeyboardDxe)
+//   Up      Volume Up
+//   Down    Volume Down
+//   Escape  Home, Back (touch key)
+//   Tab     Menu (touch key)
+// The keypad sends these with EFI_SHIFT_STATE_VALID, as the boot manager
+// registers them.
+//
+STATIC CONST EFI_INPUT_KEY  mSetupKeys[] = {
+  { SCAN_NULL, CHAR_CARRIAGE_RETURN },
+  { SCAN_UP,   CHAR_NULL            },
+  { SCAN_DOWN, CHAR_NULL            },
+  { SCAN_ESC,  CHAR_NULL            },
+  { SCAN_NULL, CHAR_TAB             },
+};
+
 STATIC
 VOID
 PlatformRegisterSetupKey(
@@ -448,24 +467,31 @@ PlatformRegisterSetupKey(
 )
 {
   EFI_STATUS                   Status;
-  EFI_INPUT_KEY                PowerBtn;
+  EFI_INPUT_KEY                Key;
   EFI_BOOT_MANAGER_LOAD_OPTION BootOption;
+  UINTN                        Index;
 
-  //
-  // Map Power to Boot Manager Menu
-  //
-  PowerBtn.ScanCode    = SCAN_NULL;
-  PowerBtn.UnicodeChar = CHAR_CARRIAGE_RETURN;
   Status = EfiBootManagerGetBootManagerMenu(&BootOption);
-  ASSERT_EFI_ERROR(Status);
-  Status = EfiBootManagerAddKeyOptionVariable(
-      NULL, 
-      (UINT16) BootOption.OptionNumber, 
-      0, 
-      &PowerBtn, 
-      NULL
-  );
-  ASSERT (Status == EFI_SUCCESS || Status == EFI_ALREADY_STARTED);
+  if (EFI_ERROR(Status)) {
+    DEBUG((DEBUG_ERROR, "PlatformBm: no Boot Manager Menu, no setup keys: %r\n", Status));
+    return;
+  }
+
+  for (Index = 0; Index < ARRAY_SIZE (mSetupKeys); Index++) {
+    Key = mSetupKeys[Index];
+    Status = EfiBootManagerAddKeyOptionVariable(
+        NULL,
+        (UINT16) BootOption.OptionNumber,
+        0,
+        &Key,
+        NULL
+    );
+    if (EFI_ERROR(Status) && (Status != EFI_ALREADY_STARTED)) {
+      DEBUG((DEBUG_ERROR, "PlatformBm: setup key %04x/%04x: %r\n",
+             Key.ScanCode, Key.UnicodeChar, Status));
+    }
+  }
+  EfiBootManagerFreeLoadOption(&BootOption);
 }
 
 
@@ -619,7 +645,7 @@ PlatformBootManagerWaitCallback (
   Status = BootLogoUpdateProgress (
              White.Pixel,
              Black.Pixel,
-             L"Press Power Button for Setup Utility\n",
+             L"Press any button or tap the screen for Setup\n",
              White.Pixel,
              (Timeout - TimeoutRemain) * 100 / Timeout,
              0

@@ -1,6 +1,7 @@
 #include <PiDxe.h>
 #include <Library/LKEnvLib.h>
 #include <Library/QcomTargetMmcSdhciLib.h>
+#include <Library/FrameBufferSerialPortLib.h>
 #include <Library/QcomGpioTlmmLib.h>
 #include <Library/QcomPm8x41Lib.h>
 #include <Library/TimerLib.h>
@@ -90,23 +91,29 @@ STATIC VOID SdLdoOn(CONST CHAR8 *Name, UINT32 Base)
          (En & LDO_ENABLE_BIT) ? " (on, 2.95 V)" : " (write refused)"));
 }
 
-STATIC VOID SdSlotPowerOn(VOID)
+/* TRUE (and the slot powered) if a card is inserted */
+STATIC BOOLEAN SdSlotPowerOn(VOID)
 {
-  UINTN Present;
+  BOOLEAN Present;
 
   /* Card detect: plain input with pull-up, card pulls it low */
   gGpioTlmm->SetFunction(SD_CD_GPIO, 0);
   gGpioTlmm->SetPull(SD_CD_GPIO, GPIO_PULL_UP);
   gGpioTlmm->DirectionInput(SD_CD_GPIO);
   MicroSecondDelay(100);
-  Present = (gGpioTlmm->Get(SD_CD_GPIO) == 0);
+  Present = (BOOLEAN)(gGpioTlmm->Get(SD_CD_GPIO) == 0);
   DEBUG((EFI_D_ERROR, "SD: card detect GPIO %u = %u: %a\n", SD_CD_GPIO,
          (UINT32)!Present, Present ? "card inserted" : "no card"));
+  if (!Present) {
+    /* no hot plug in UEFI: an empty slot stays off */
+    return FALSE;
+  }
 
   /* Card power before I/O power, then let the card come up */
   SdLdoOn("L18 vdd", PM8226_L18);
   SdLdoOn("L21 vdd-io", PM8226_L21);
   MicroSecondDelay(10000);
+  return TRUE;
 }
 
 VOID LibQcomTargetMmcSdhciInit(INIT_SLOT_CB InitSlot)
@@ -116,6 +123,7 @@ VOID LibQcomTargetMmcSdhciInit(INIT_SLOT_CB InitSlot)
     uint8_t cmd;
     uint8_t dat;
     struct mmc_config_data config = {0};
+    struct mmc_device *Card;
 
   /* Try slot 1 */
   config.bus_width     = DATA_BUS_WIDTH_8BIT;
@@ -187,11 +195,16 @@ VOID LibQcomTargetMmcSdhciInit(INIT_SLOT_CB InitSlot)
   gGpioTlmm->tlmm_set_hdrive_ctrl(sdc2_hdrv_cfg, ARRAY_SIZE(sdc2_hdrv_cfg));
   gGpioTlmm->tlmm_set_pull_ctrl(sdc2_pull_cfg, ARRAY_SIZE(sdc2_pull_cfg));
 
-    // Init SD card slot
-    SdSlotPowerOn();
-    if (InitSlot(&config) == NULL) {
-        DEBUG((DEBUG_ERROR, "SD: no SD card found in slot %u\n", config.slot));
+    // Init SD card slot (only with a card in it)
+    if (!SdSlotPowerOn()) {
+        DEBUG((DEBUG_ERROR, FBCON_STATUS_ONLY (FBCON_ROW_SD) "SD card: none inserted (insert it before power-on)\n"));
+        return;
+    }
+    Card = InitSlot(&config);
+    if (Card == NULL) {
+        DEBUG((DEBUG_ERROR, FBCON_STATUS_WARN (FBCON_ROW_SD) "SD card: inserted, but it does not answer\n"));
     } else {
-        DEBUG((DEBUG_ERROR, "SD: SD card ready\n"));
+        DEBUG((DEBUG_ERROR, FBCON_STATUS (FBCON_ROW_SD) "SD card: ready, %u MiB\n",
+               (UINT32)(Card->card.capacity >> 20)));
     }
 }

@@ -1,0 +1,55 @@
+## @file
+#  On-screen touch keyboard of the Samsung SM-N7502 (hl3gds) build, drawn
+#  in the screen log area below the console; opens with the UEFI Shell and
+#  the setup menu.  During boot a tap on the screen sends Enter (Setup).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = TouchKeyboardDxe
+  FILE_GUID                      = 050B47B1-D11D-42CC-9740-9D5EA2286218
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = TouchKeyboardDxeInitialize
+
+[Sources.common]
+  TouchKeyboardDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  ArmPkg/ArmPkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  MSM8909Pkg/MSM8909Pkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  PcdLib
+  PrintLib
+  SerialPortLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Guids]
+  gEfiEventReadyToBootGuid          ## CONSUMES ## Event
+  gEfiEventExitBootServicesGuid     ## CONSUMES ## Event
+
+[Protocols]
+  gTouchStateProtocolGuid           ## CONSUMES
+  gTouchKeyboardProtocolGuid        ## PRODUCES
+  gEfiLoadedImageProtocolGuid       ## CONSUMES ## Notify
+
+[FixedPcd]
+  gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferAddress
+  gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferWidth
+  gMSM8909PkgTokenSpaceGuid.PcdMipiFrameBufferHeight
+
+[Depex]
+  gTouchStateProtocolGuid
