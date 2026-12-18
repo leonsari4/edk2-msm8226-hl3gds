@@ -610,7 +610,8 @@ FtsInitChip (
   CONST UINT8  WantSys1[3]   = { EVENTID_RESULT_READ_REGISTER, 0x07, 0xFB };
   CONST UINT8  WantSys2[3]   = { EVENTID_RESULT_READ_REGISTER, 0x17, 0xFB };
   CONST UINT8  WantChan[3]   = { EVENTID_RESULT_READ_REGISTER, 0x00, 0x14 };
-  /* fts_fw_wait_for_event (0x03) after CX tuning, (0x07) after self tuning */
+  /* fts_fw_wait_for_event (0x03) after CX tuning, (0x07) after self tuning;
+     Samsung's driver reads up to 301 times, 10 ms apart (about 3 s) */
   CONST UINT8  WantCxDone[3] = { EVENTID_STATUS_EVENT, 0x0B, 0x03 };
   CONST UINT8  WantSsDone[3] = { EVENTID_STATUS_EVENT, 0x0B, 0x07 };
   UINT8        StatusReg     = READ_STATUS;
@@ -693,10 +694,10 @@ FtsInitChip (
       MicroSecondDelay (200000);
       CxOk = !EFI_ERROR (FtsCmdStep (CX_TUNNING, Failed, sizeof (Failed)));
       MicroSecondDelay (300000);
-      CxOk = FtsWaitEvent (WantCxDone, sizeof (WantCxDone), 1500, NULL) && CxOk;
+      CxOk = FtsWaitEvent (WantCxDone, sizeof (WantCxDone), 3000, NULL) && CxOk;
       SsOk = !EFI_ERROR (FtsCmdStep (SELF_AUTO_TUNE, Failed, sizeof (Failed)));
       MicroSecondDelay (300000);
-      SsOk = FtsWaitEvent (WantSsDone, sizeof (WantSsDone), 1500, NULL) && SsOk;
+      SsOk = FtsWaitEvent (WantSsDone, sizeof (WantSsDone), 3000, NULL) && SsOk;
       Tune = (CxOk && SsOk) ? " tuned" : " tune ?";
     }
   }

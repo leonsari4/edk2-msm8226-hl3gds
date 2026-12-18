@@ -1044,9 +1044,13 @@ UpdateUsbRow (
     AsciiSPrint(Text, sizeof(Text), "USB OTG: 5V on at the port; device: %a", Device);
     SetUsbRow(FALSE, Text);
   } else if (mOtgBattLow) {
-    AsciiSPrint(Text, sizeof(Text), "USB OTG: battery too low for OTG (%u.%02u V): charge it",
-                MV_TO_V(mVbatMv));
-    SetUsbRow(TRUE, Text);
+    if (mVbatMv != 0) {
+      AsciiSPrint(Text, sizeof(Text), "USB OTG: battery too low for OTG (%u.%02u V): charge it",
+                  MV_TO_V(mVbatMv));
+      SetUsbRow(TRUE, Text);
+    } else {
+      SetUsbRow(TRUE, "USB OTG: battery too low for OTG: charge it");
+    }
   } else if (mOtgOverCurrent) {
     SetUsbRow(TRUE, "USB OTG: SMB358 OTG over-current (see log)");
   } else {
