@@ -55,7 +55,7 @@ STATIC VOID UartInit(VOID)
 
   SerialPortInitialize();
 
-  DEBUG((EFI_D_ERROR, "SM-N7502 UEFI build 4 (" __DATE__ " " __TIME__ ")\n"));
+  DEBUG((EFI_D_ERROR, "SM-N7502 UEFI build 5 (" __DATE__ " " __TIME__ ")\n"));
   DEBUG((EFI_D_INFO, "\nTianoCore on MSM8226 (ARM)\n"));
   DEBUG(
       (EFI_D_INFO, "Firmware version %s built %a %a\n\n",

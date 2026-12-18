@@ -41,6 +41,18 @@
  * PM8226 registers changed for OTG are restored when the adapter goes.
  * The result is shown in the pinned "USB OTG" status row; the registers
  * that tell where the 5V stops are printed after every switch-on.
+ *
+ * Build 5 (build 4: boost on with Samsung's exact register values, still
+ * no 5V; SMB358 interrupt status F = 0x10) reads why: bit 4 of status F is
+ * the real-time state of "otg_batt_uv" (OTG battery under-voltage, Qualcomm
+ * smb358-charger.c), i.e. the charger refuses the boost because the battery
+ * is below its OTG limit (OTG_TLIM bits 1:0 = 11 = 3.3 V, Samsung's
+ * comment).  That is decoded and shown in the status row, together with
+ * the battery voltage, read from the PM8226 voltage ADC the way the hl3gds
+ * kernel's qpnp-adc-voltage.c does it (VBAT_SNS, VPH_PWR, USB_IN; absolute
+ * calibration against the 1.25 V and buffered 625 mV references).
+ * Lines that only repeat what the status row says are no longer printed,
+ * so the 13-row screen log keeps the ones that matter.
  */
 
 #include <PiDxe.h>
@@ -79,6 +91,44 @@
 #define   PM_BATT_PRES             BIT0 /* BAT_IF INT_RT_STS */
 #define PM_USB_CHGPTH_STATUS       0x09
 #define   PM_USB_VALID             BIT7
+
+/*
+ * PM8226 voltage ADC VADC1_USR (SPMI SID 0, stock DT vadc@3100), programmed
+ * as the hl3gds kernel's qpnp-adc-voltage.c does it: normal mode with both
+ * trims, decimation type 2 (as its calibration), no settle delay, one
+ * sample, end of conversion polled (qcom,vadc-poll-eoc).
+ */
+#define PMADC_BASE                 0x03100
+#define PMADC_STATUS1              0x08
+#define   PMADC_STATUS1_REQ_EOC    0x03 /* REQ_STS bit 1, EOC bit 0 */
+#define   PMADC_STATUS1_EOC        0x01
+#define PMADC_MODE_CTL             0x40
+#define   PMADC_MODE_NORMAL_TRIM   0x03 /* normal mode, AMUX_TRIM_EN, ADC_TRIM_EN */
+#define PMADC_EN_CTL1              0x46
+#define   PMADC_EN                 BIT7
+#define PMADC_CH_SEL_CTL           0x48
+#define PMADC_DIG_PARAM            0x50
+#define   PMADC_DECIMATION_TYPE2   (1 << 3)
+#define PMADC_HW_SETTLE_DELAY      0x51
+#define PMADC_CONV_REQ             0x52
+#define   PMADC_CONV_REQ_SET       BIT7
+#define PMADC_FAST_AVG_CTL         0x5A
+#define PMADC_DATA0                0x60
+#define PMADC_DATA1                0x61
+#define PMADC_CODE_MIN             0x6000 /* qpnp_vadc_check_result () clamps to these */
+#define PMADC_CODE_MAX             0xA800
+#define PMADC_POLL_MS              40     /* the kernel: 20 polls, 2 ms apart */
+#define PMADC_REF_625_UV           625000
+#define PMADC_SLOPE_MIN            0x100  /* 1.25 V code - 625 mV code, sanity */
+/* stock DT channels; qcom,pre-div-channel-scaling 1 = 1/3, 4 = 1/20 */
+#define PMADC_CH_USB_IN            0x00   /* usb_in, 1/20 */
+#define PMADC_CH_VBAT_SNS          0x06   /* vbat_sns, 1/3 */
+#define PMADC_CH_VPH_PWR           0x07   /* vph_pwr, 1/3 */
+#define PMADC_CH_REF_625MV         0x09   /* ref_625mv */
+#define PMADC_CH_REF_1250MV        0x0A   /* ref_1250v */
+#define PMADC_CH_REF_BUF_625MV     0x0C   /* ref_buf_625mv: the kernel's 625 mV
+                                             reference when the DT lists it */
+#define BATTERY_REFRESH_TICKS      20     /* status row battery: every 10 s */
 
 /* Bit-banged I2C bus i2c@15 (stock DT) */
 #define PMIC_I2C_SDA               4
@@ -126,6 +176,15 @@
 #define   SMB358_CMDA_OTG_EN       BIT4
 #define SMB358_COMMAND_B           0x31
 #define SMB358_STATUS_A            0x3B
+/* Interrupt status E / F: two bits per source, real-time status (even bit)
+   and latched (odd bit); Qualcomm smb358-charger.c: IRQ_E_INPUT_UV_BIT
+   BIT(0); IRQ_F_OTG_BATT_FAIL_BIT BIT(4) ("otg_batt_uv"), IRQ_F_OTG_OC_BIT
+   BIT(6) ("otg_oc") */
+#define SMB358_IRQ_E               0x39
+#define   SMB358_IRQE_USBIN_UV     BIT0
+#define SMB358_IRQ_F               0x3A
+#define   SMB358_IRQF_OTG_BATT_UV  BIT4
+#define   SMB358_IRQF_OTG_OC       BIT6
 #define SMB358_THERM_CONTROL_A     0x07
 /* smb358_charger_function_control() with a cable that is not the battery
    (OTG included), before smb358_charger_otg_control() */
@@ -228,6 +287,15 @@ STATIC UINT8         mPmicChgCtrl;      /* CHG_CTRL before OTG */
 STATIC BOOLEAN       mSmbSaved;
 STATIC UINT8         mSmbSave[5];
 STATIC CHAR8         mUsbRow[FBCON_COLUMNS_MAX];
+STATIC BOOLEAN       mAdcCalibrated;
+STATIC UINT16        mAdcRef625;
+STATIC UINT16        mAdcRef1250;
+STATIC UINT8         mAdcRef625Channel;
+STATIC UINT32        mVbatMv;           /* last battery reading, 0 = none */
+STATIC UINT32        mVbatBeforeMv;     /* battery just before the boost */
+STATIC UINTN         mBatteryTicks;
+STATIC BOOLEAN       mOtgBattLow;       /* SMB358: battery under the OTG limit */
+STATIC BOOLEAN       mOtgOverCurrent;   /* SMB358: OTG over-current */
 
 /* SMB358 registers changed for OTG: saved before, written back in this
    order afterwards (the non-volatile ones while writes are still allowed) */
@@ -336,6 +404,169 @@ PmWrite (
   OldTpl = gBS->RaiseTPL(TPL_NOTIFY);
   gPm8x41->pm8x41_reg_write(Addr, Val);
   gBS->RestoreTPL(OldTpl);
+}
+
+/*
+ * One conversion of the PM8226 voltage ADC (qpnp_vadc_configure (), then
+ * EOC polled and DATA0/DATA1 read as qpnp_vadc_read_conversion_result ()).
+ */
+STATIC EFI_STATUS
+AdcConvert (
+  IN  UINT8   Channel,
+  OUT UINT16  *Code
+  )
+{
+  UINTN   Ms;
+  UINT8   Status1 = 0;
+  UINT8   Lsb;
+  UINT8   Msb;
+  UINT16  Value;
+
+  PmWrite(PMADC_BASE + PMADC_MODE_CTL, PMADC_MODE_NORMAL_TRIM);
+  PmWrite(PMADC_BASE + PMADC_CH_SEL_CTL, Channel);
+  PmWrite(PMADC_BASE + PMADC_DIG_PARAM, PMADC_DECIMATION_TYPE2);
+  PmWrite(PMADC_BASE + PMADC_HW_SETTLE_DELAY, 0);
+  PmWrite(PMADC_BASE + PMADC_FAST_AVG_CTL, 0);
+  PmWrite(PMADC_BASE + PMADC_EN_CTL1, PMADC_EN);
+  PmWrite(PMADC_BASE + PMADC_CONV_REQ, PMADC_CONV_REQ_SET);
+
+  for (Ms = 0; Ms < PMADC_POLL_MS; Ms++) {
+    MicroSecondDelay(1000);
+    Status1 = PmRead(PMADC_BASE + PMADC_STATUS1) & PMADC_STATUS1_REQ_EOC;
+    if (Status1 == PMADC_STATUS1_EOC) {
+      break;
+    }
+  }
+  if (Status1 != PMADC_STATUS1_EOC) {
+    PmWrite(PMADC_BASE + PMADC_EN_CTL1, 0);
+    return EFI_TIMEOUT;
+  }
+
+  Lsb = PmRead(PMADC_BASE + PMADC_DATA0);
+  Msb = PmRead(PMADC_BASE + PMADC_DATA1);
+  PmWrite(PMADC_BASE + PMADC_EN_CTL1, 0);
+
+  Value = (UINT16)((Msb << 8) | Lsb);
+  if (Value < PMADC_CODE_MIN) {
+    Value = PMADC_CODE_MIN;
+  } else if (Value > PMADC_CODE_MAX) {
+    Value = PMADC_CODE_MAX;
+  }
+  *Code = Value;
+  return EFI_SUCCESS;
+}
+
+/*
+ * Absolute calibration once (qpnp_vadc_calib_device ()): the codes of the
+ * 1.25 V reference and of the buffered 625 mV one (the plain 625 mV one if
+ * the buffered one gives no usable slope).
+ */
+STATIC EFI_STATUS
+AdcCalibrate (
+  VOID
+  )
+{
+  STATIC CONST UINT8 Ref625[2] = { PMADC_CH_REF_BUF_625MV, PMADC_CH_REF_625MV };
+  EFI_STATUS Status;
+  UINTN      Index;
+
+  if (mAdcCalibrated) {
+    return EFI_SUCCESS;
+  }
+
+  Status = AdcConvert(PMADC_CH_REF_1250MV, &mAdcRef1250);
+  if (EFI_ERROR(Status)) {
+    return Status;
+  }
+  for (Index = 0; Index < ARRAY_SIZE(Ref625); Index++) {
+    Status = AdcConvert(Ref625[Index], &mAdcRef625);
+    if (!EFI_ERROR(Status) && (mAdcRef1250 >= mAdcRef625 + PMADC_SLOPE_MIN)) {
+      mAdcRef625Channel = Ref625[Index];
+      mAdcCalibrated    = TRUE;
+      return EFI_SUCCESS;
+    }
+  }
+  return EFI_ERROR(Status) ? Status : EFI_DEVICE_ERROR;
+}
+
+/*
+ * Millivolts at the input of a channel whose prescaler divides by
+ * Prescale: qpnp_adc_scale_default () with absolute calibration,
+ *   uV = (code - code625) * 625000 / (code1250 - code625) + 625000,
+ * then times Prescale.
+ */
+STATIC EFI_STATUS
+AdcReadMv (
+  IN  UINT8   Channel,
+  IN  UINT32  Prescale,
+  OUT UINT32  *Mv
+  )
+{
+  EFI_STATUS Status;
+  UINT16     Code;
+  UINT32     Span;
+  UINT64     Delta;
+  UINT32     Uv;
+
+  Status = AdcCalibrate();
+  if (!EFI_ERROR(Status)) {
+    Status = AdcConvert(Channel, &Code);
+  }
+  if (EFI_ERROR(Status)) {
+    return Status;
+  }
+
+  Span = (UINT32)(mAdcRef1250 - mAdcRef625);
+  if (Code >= mAdcRef625) {
+    Delta = DivU64x32(MultU64x32((UINT64)(Code - mAdcRef625), PMADC_REF_625_UV), Span);
+    Uv    = PMADC_REF_625_UV + (UINT32)Delta;
+  } else {
+    Delta = DivU64x32(MultU64x32((UINT64)(mAdcRef625 - Code), PMADC_REF_625_UV), Span);
+    Uv    = (Delta >= PMADC_REF_625_UV) ? 0 : (PMADC_REF_625_UV - (UINT32)Delta);
+  }
+  *Mv = (UINT32)DivU64x32(MultU64x32(Uv, Prescale), 1000);
+  return EFI_SUCCESS;
+}
+
+/* "%u.%02u V" arguments for a millivolt value */
+#define MV_TO_V(Mv)  (UINT32)((Mv) / 1000), (UINT32)(((Mv) % 1000) / 10)
+
+STATIC EFI_STATUS
+ReadBatteryMv (
+  OUT UINT32  *Mv
+  )
+{
+  return AdcReadMv(PMADC_CH_VBAT_SNS, 3, Mv);
+}
+
+/* Boot: battery, system rail (VPH_PWR) and the PM8226 USB_IN pin. */
+STATIC VOID
+LogSupplies (
+  VOID
+  )
+{
+  UINT32     Vbat  = 0;
+  UINT32     Vph   = 0;
+  UINT32     UsbIn = 0;
+  EFI_STATUS Status;
+
+  Status = ReadBatteryMv(&Vbat);
+  if (!EFI_ERROR(Status)) {
+    Status = AdcReadMv(PMADC_CH_VPH_PWR, 3, &Vph);
+  }
+  if (!EFI_ERROR(Status)) {
+    Status = AdcReadMv(PMADC_CH_USB_IN, 20, &UsbIn);
+  }
+  DEBUG((EFI_D_INFO, "UsbOtg: ADC refs %04x (ch %02x) %04x\n",
+         mAdcRef625, mAdcRef625Channel, mAdcRef1250));
+  if (EFI_ERROR(Status)) {
+    DEBUG((EFI_D_ERROR, "UsbOtg: PM8226 ADC failed: %r (refs %04x %04x)\n",
+           Status, mAdcRef625, mAdcRef1250));
+    return;
+  }
+  mVbatMv = Vbat;
+  DEBUG((EFI_D_ERROR, "UsbOtg: battery %u.%02u V, VPH %u.%02u V, USB_IN %u.%02u V\n",
+         MV_TO_V(Vbat), MV_TO_V(Vph), MV_TO_V(UsbIn)));
 }
 
 /* Read-only report of a PHY supply; switch it on if it is off. */
@@ -518,7 +749,8 @@ MuicInit (
   if (!EFI_ERROR(Status)) {
     Status = I2cWriteReg(SM5502_ADDR, SM5502_CHGPUMP_SET, SM5502_INIT_CHGPUMP_SET);
   }
-  DEBUG((EFI_D_ERROR, "UsbOtg: MUIC init as stock: pump %02x timing %02x -> %02x %02x: %r\n",
+  DEBUG((EFI_ERROR(Status) ? EFI_D_ERROR : EFI_D_INFO,
+         "UsbOtg: MUIC init as stock: pump %02x timing %02x -> %02x %02x: %r\n",
          Pump, Timing, SM5502_INIT_CHGPUMP_SET, SM5502_INIT_TIMING_SET1, Status));
 }
 
@@ -572,7 +804,7 @@ PmicChargerHold (
     }
     PmWrite(PM_CHGR_BASE + PM_CHGR_CHG_CTRL, Val);
     mPmicHeld = TRUE;
-    DEBUG((EFI_D_ERROR, "UsbOtg: PM8226 charger off as stock: chg_ctrl %02x -> %02x\n",
+    DEBUG((EFI_D_INFO, "UsbOtg: PM8226 charger off as stock: chg_ctrl %02x -> %02x\n",
            mPmicChgCtrl, PmRead(PM_CHGR_BASE + PM_CHGR_CHG_CTRL)));
   } else if (!Hold && mPmicHeld) {
     PmWrite(PM_CHGR_BASE + PM_CHGR_CHG_CTRL, mPmicChgCtrl);
@@ -696,11 +928,13 @@ ReportOtgPower (
   STATIC CONST UINT8 MuicRegs[] = {
     SM5502_MANUAL_SW1, SM5502_CONTROL, SM5502_VBUSINVALID, SM5502_CHGPUMP_SET
   };
-  UINT8 Smb[ARRAY_SIZE(SmbRegs)];
-  UINT8 Muic[ARRAY_SIZE(MuicRegs)];
-  UINT8 PmUsb = 0xEE;
-  UINT8 PmChg = 0xEE;
-  UINTN Index;
+  UINT8  Smb[ARRAY_SIZE(SmbRegs)];
+  UINT8  Muic[ARRAY_SIZE(MuicRegs)];
+  UINT8  PmUsb = 0xEE;
+  UINT8  PmChg = 0xEE;
+  UINTN  Index;
+  UINT32 Vbat  = 0;
+  UINT32 UsbIn = 0;
 
   for (Index = 0; Index < ARRAY_SIZE(SmbRegs); Index++) {
     if (EFI_ERROR(I2cReadReg(SMB358_ADDR, SmbRegs[Index], &Smb[Index]))) {
@@ -726,6 +960,28 @@ ReportOtgPower (
          Smb[11], Smb[12], Smb[13], Smb[14], Smb[15]));
   DEBUG((EFI_D_ERROR, "OTG MUIC sw %02x ctl %02x vbus %02x pump %02x, PMIC usb %02x chg %02x\n",
          Muic[0], Muic[1], Muic[2], Muic[3], PmUsb, PmChg));
+
+  /* Battery now (and just before the boost) and the PM8226 USB_IN pin */
+  if (!EFI_ERROR(ReadBatteryMv(&Vbat)) &&
+      !EFI_ERROR(AdcReadMv(PMADC_CH_USB_IN, 20, &UsbIn))) {
+    mVbatMv = Vbat;
+    DEBUG((EFI_D_ERROR, "OTG: battery %u.%02u V (%u.%02u V before), USB_IN %u.%02u V\n",
+           MV_TO_V(Vbat), MV_TO_V(mVbatBeforeMv), MV_TO_V(UsbIn)));
+  }
+
+  /* Why the SMB358 gives no 5V: real-time bits of interrupt status F */
+  mOtgBattLow     = (Smb[10] != 0xEE) && ((Smb[10] & SMB358_IRQF_OTG_BATT_UV) != 0);
+  mOtgOverCurrent = (Smb[10] != 0xEE) && ((Smb[10] & SMB358_IRQF_OTG_OC) != 0);
+  if (mOtgBattLow) {
+    DEBUG((EFI_D_ERROR, "OTG: SMB358 refuses 5V: battery under its 3.3 V OTG limit\n"));
+  }
+  if (mOtgOverCurrent) {
+    DEBUG((EFI_D_ERROR, "OTG: SMB358 reports OTG over-current\n"));
+  }
+  if (!mOtgBattLow && !mOtgOverCurrent && (Smb[9] != 0xEE) &&
+      ((Smb[9] & SMB358_IRQE_USBIN_UV) != 0) && !mPortVbus) {
+    DEBUG((EFI_D_ERROR, "OTG: SMB358 input under-voltage: the boost gives no 5V\n"));
+  }
 }
 
 /* Pinned "USB OTG" status row; drawn only when the text changes. */
@@ -764,8 +1020,18 @@ UpdateUsbRow (
   }
 
   if (!Adapter) {
-    SetUsbRow(FALSE, ExternalVbus ? "USB OTG: PC/charger cable in, no OTG adapter" :
-                                    "USB OTG: no adapter (plug it in any time)");
+    if ((mVbatMv != 0) && ExternalVbus) {
+      AsciiSPrint(Text, sizeof(Text), "USB OTG: PC/charger cable in; battery %u.%02u V",
+                  MV_TO_V(mVbatMv));
+      SetUsbRow(FALSE, Text);
+    } else if (mVbatMv != 0) {
+      AsciiSPrint(Text, sizeof(Text), "USB OTG: no adapter (plug in any time); battery %u.%02u V",
+                  MV_TO_V(mVbatMv));
+      SetUsbRow(FALSE, Text);
+    } else {
+      SetUsbRow(FALSE, ExternalVbus ? "USB OTG: PC/charger cable in, no OTG adapter" :
+                                      "USB OTG: no adapter (plug it in any time)");
+    }
   } else if (!mBoostOn) {
     if (ExternalVbus) {
       AsciiSPrint(Text, sizeof(Text), "USB OTG: adapter with own 5V; device: %a", Device);
@@ -777,6 +1043,12 @@ UpdateUsbRow (
   } else if (mPortVbus) {
     AsciiSPrint(Text, sizeof(Text), "USB OTG: 5V on at the port; device: %a", Device);
     SetUsbRow(FALSE, Text);
+  } else if (mOtgBattLow) {
+    AsciiSPrint(Text, sizeof(Text), "USB OTG: battery too low for OTG (%u.%02u V): charge it",
+                MV_TO_V(mVbatMv));
+    SetUsbRow(TRUE, Text);
+  } else if (mOtgOverCurrent) {
+    SetUsbRow(TRUE, "USB OTG: SMB358 OTG over-current (see log)");
   } else {
     SetUsbRow(TRUE, "USB OTG: boost on, MUIC sees no 5V (see log)");
   }
@@ -789,6 +1061,9 @@ OtgPowerOn (
   )
 {
   RouteMuic(TRUE);
+  if (EFI_ERROR(ReadBatteryMv(&mVbatBeforeMv))) {
+    mVbatBeforeMv = 0;
+  }
   PmicChargerHold(TRUE);
   mBoostStatus = SetOtgBoost(TRUE);
   if (EFI_ERROR(mBoostStatus)) {
@@ -809,7 +1084,9 @@ OtgPowerOff (
     PmicChargerHold(FALSE);
   }
   RouteMuic(FALSE);
-  mPortVbus = FALSE;
+  mPortVbus       = FALSE;
+  mOtgBattLow     = FALSE;
+  mOtgOverCurrent = FALSE;
 }
 
 /*
@@ -827,6 +1104,14 @@ OtgMonitorNotify (
 {
   UINT8   Adc;
   BOOLEAN Vbus = FALSE;
+  UINT32  Vbat;
+
+  if (++mBatteryTicks >= BATTERY_REFRESH_TICKS) {
+    mBatteryTicks = 0;
+    if (!EFI_ERROR(ReadBatteryMv(&Vbat))) {
+      mVbatMv = Vbat;
+    }
+  }
 
   if (!mBusOk || EFI_ERROR(ReadMuicAdc(&Adc))) {
     return;
@@ -886,11 +1171,14 @@ StartOtgPower (
   EFI_STATUS VbusStatus;
   EFI_STATUS Status;
 
+  /* PM8226 ADC, independent of the I2C bus below */
+  LogSupplies();
+
   GpioI2cInit(&mBus);
   MicroSecondDelay(100);
 
   Status = I2cReadReg(SM5502_ADDR, SM5502_DEVICE_ID, &Id);
-  DEBUG((EFI_D_ERROR, "UsbOtg: I2C GPIO %u/%u: SM5502 id %02x (%r)\n",
+  DEBUG((EFI_ERROR(Status) ? EFI_D_ERROR : EFI_D_INFO, "UsbOtg: I2C GPIO %u/%u: SM5502 id %02x (%r)\n",
          PMIC_I2C_SDA, PMIC_I2C_SCL, Id, Status));
   if (EFI_ERROR(Status)) {
     DEBUG((EFI_D_ERROR, "UsbOtg: MUIC not answering, no OTG power control\n"));
@@ -903,7 +1191,7 @@ StartOtgPower (
 
   AdcStatus  = ReadMuicAdc(&Adc);
   VbusStatus = ReadExternalVbus(&Vbus);
-  DEBUG((EFI_D_ERROR, "UsbOtg: ID ADC %02x%a, external VBUS %u\n", Adc,
+  DEBUG((EFI_D_INFO, "UsbOtg: ID ADC %02x%a, external VBUS %u\n", Adc,
          (Adc == SM5502_ADC_OTG) ? " = OTG adapter" :
          (Adc == SM5502_ADC_OPEN) ? " = no adapter" : "", Vbus));
 
@@ -915,7 +1203,7 @@ StartOtgPower (
       OtgPowerOn();
     }
   } else {
-    DEBUG((EFI_D_ERROR, "UsbOtg: no OTG adapter yet; plug it in any time\n"));
+    DEBUG((EFI_D_INFO, "UsbOtg: no OTG adapter yet; plug it in any time\n"));
   }
   UpdateUsbRow((Adc == SM5502_ADC_OTG), mBoostOn ? FALSE : Vbus);
 
@@ -1089,7 +1377,8 @@ UsbStatusNotify (
   Status = gBS->LocateProtocol(&gEfiUsb2HcProtocolGuid, NULL, &Hc);
   PortSc = MmioRead32(mOp + OP_PORTSC);
   IntSts = UlpiRead(ULPI_USB_INT_STS);
-  DEBUG((EFI_D_ERROR, "UsbOtg: 3s: USB2HC %r, USBCMD %08x PORTSC %08x (device %u), PHY VBUS %u line %u, boost %a\n",
+  DEBUG(((EFI_ERROR(Status) || mBoostOn || ((PortSc & 1) != 0)) ? EFI_D_ERROR : EFI_D_INFO,
+         "UsbOtg: 3s: USB2HC %r, USBCMD %08x PORTSC %08x (device %u), PHY VBUS %u line %u, boost %a\n",
          Status, MmioRead32(mOp + OP_USBCMD), PortSc, PortSc & 1,
          (IntSts >> 1) & 1, UlpiRead(ULPI_DEBUG) & 3, mBoostOn ? "on" : "off"));
 }
